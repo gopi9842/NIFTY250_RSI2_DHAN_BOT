@@ -212,7 +212,7 @@ def place_cnc_order(
 def load_state() -> dict:
     if not STATE_PATH.exists():
         return {"active_trade": None}
-    return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    return json.loads(STATE_PATH.read_text(encoding="utf-8-sig"))
 
 
 def save_state(state: dict) -> None:
