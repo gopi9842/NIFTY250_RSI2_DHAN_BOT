@@ -1,8 +1,9 @@
 import csv
 import json
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import requests
@@ -12,6 +13,7 @@ DHAN_BASE = "https://api.dhan.co/v2"
 CONFIG_PATH = Path("bot_config.txt")
 STATE_PATH = Path("active_trade_state.json")
 SCRIP_PATH = Path("data/dhan_scrip_master.csv")
+IST = ZoneInfo("Asia/Kolkata")
 
 SYMBOL_FILE_CANDIDATES = [
     Path("ind_niftylargemidcap250list.csv"),
@@ -172,9 +174,9 @@ def fetch_indicators(
     rsi_period: int,
     yf_period: str,
     yf_interval: str,
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, dict[str, pd.Series]]:
     if not symbols:
-        return pd.DataFrame()
+        return pd.DataFrame(), {}
     tickers = [f"{s}.NS" for s in symbols]
     data = yf.download(
         tickers,
@@ -187,6 +189,8 @@ def fetch_indicators(
     )
     min_bars = max(ema_period + 5, sma_exit_period + 2, rsi_period + 3)
     rows = []
+    close_series_map: dict[str, pd.Series] = {}
+
     for sym in symbols:
         tk = f"{sym}.NS"
         try:
@@ -196,6 +200,9 @@ def fetch_indicators(
         if df is None or df.empty or "Close" not in df:
             continue
         close = df["Close"].dropna()
+        if close.empty:
+            continue
+        close_series_map[sym] = close
         if len(close) < min_bars:
             continue
         ema_val = close.ewm(span=ema_period, adjust=False).mean().iloc[-1]
@@ -210,7 +217,30 @@ def fetch_indicators(
                 "rsi": float(rsi_val),
             }
         )
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows), close_series_map
+
+
+def elapsed_trading_days(
+    entry_date_str: str | None,
+    close_series: pd.Series | None,
+    fallback_days_held: int = 0,
+) -> int:
+    if not entry_date_str:
+        return fallback_days_held + 1
+
+    try:
+        entry_dt = date.fromisoformat(entry_date_str)
+    except ValueError:
+        return fallback_days_held + 1
+
+    if close_series is not None and not close_series.empty:
+        bar_dates = pd.to_datetime(close_series.index).date
+        return int(sum(1 for d in bar_dates if d > entry_dt))
+
+    today_ist = datetime.now(IST).date()
+    if today_ist <= entry_dt:
+        return 0
+    return int(np.busday_count(entry_dt.isoformat(), today_ist.isoformat()))
 
 
 def place_cnc_order(
@@ -291,7 +321,7 @@ def main() -> None:
     sec_map = load_security_map()
     print(f"[SCAN] Loaded {len(symbols)} symbols, mapped {len(sec_map)} NSE equity IDs.")
 
-    df = fetch_indicators(
+    df, close_series_map = fetch_indicators(
         symbols=symbols,
         ema_period=ema_period,
         sma_exit_period=sma_exit_period,
@@ -304,12 +334,26 @@ def main() -> None:
 
     if trade:
         sym = trade["symbol"]
-        trade["days_held"] = int(trade.get("days_held", 0)) + 1
+        entry_date_str = trade.get("entry_date")
+        prev_days_held = int(trade.get("days_held", 0))
+        close_series = close_series_map.get(sym)
+
+        days_held = elapsed_trading_days(
+            entry_date_str=entry_date_str,
+            close_series=close_series,
+            fallback_days_held=prev_days_held,
+        )
+        trade["days_held"] = days_held
+
         row = df[df["symbol"] == sym] if not df.empty else pd.DataFrame()
-        exit_hit = trade["days_held"] >= max_hold_days
+        exit_hit = days_held >= max_hold_days
         if not row.empty:
             exit_hit = exit_hit or (float(row.iloc[0]["close"]) > float(row.iloc[0]["sma"]))
-        print(f"[EXIT_CHECK] {sym} days_held={trade['days_held']} exit_hit={exit_hit}")
+
+        print(
+            f"[EXIT_CHECK] {sym} entry_date={entry_date_str} "
+            f"days_held={days_held} max_hold_days={max_hold_days} exit_hit={exit_hit}"
+        )
         if exit_hit:
             place_cnc_order(client_id, trade["security_id"], "SELL", int(trade["qty"]), dry_run)
             if not dry_run:
@@ -342,7 +386,7 @@ def main() -> None:
                 "security_id": sec_id,
                 "qty": qty,
                 "entry_price": float(row["close"]),
-                "entry_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                "entry_date": datetime.now(IST).strftime("%Y-%m-%d"),
                 "days_held": 0,
             }
             save_state(state)
