@@ -12,8 +12,24 @@ import yfinance as yf
 DHAN_BASE = "https://api.dhan.co/v2"
 CONFIG_PATH = Path("bot_config.txt")
 STATE_PATH = Path("active_trade_state.json")
+TRADE_LOG_PATH = Path("trade_log.csv")
 SCRIP_PATH = Path("data/dhan_scrip_master.csv")
 IST = ZoneInfo("Asia/Kolkata")
+
+TRADE_LOG_COLUMNS = [
+    "trade_id",
+    "symbol",
+    "security_id",
+    "qty",
+    "entry_date",
+    "entry_price",
+    "exit_date",
+    "exit_price",
+    "status",
+    "pnl",
+    "pnl_pct",
+    "exit_reason",
+]
 
 SYMBOL_FILE_CANDIDATES = [
     Path("ind_niftylargemidcap250list.csv"),
@@ -282,6 +298,98 @@ def place_cnc_order(
     return result
 
 
+def load_trade_log() -> list[dict[str, str]]:
+    if not TRADE_LOG_PATH.exists():
+        return []
+    with TRADE_LOG_PATH.open("r", encoding="utf-8-sig", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def write_trade_log(rows: list[dict[str, str]]) -> None:
+    with TRADE_LOG_PATH.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=TRADE_LOG_COLUMNS)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({col: r.get(col, "") for col in TRADE_LOG_COLUMNS})
+
+
+def append_open_trade_log(
+    trade_id: str,
+    symbol: str,
+    security_id: str,
+    qty: int,
+    entry_date: str,
+    entry_price: float,
+) -> None:
+    rows = load_trade_log()
+    rows.append(
+        {
+            "trade_id": trade_id,
+            "symbol": symbol,
+            "security_id": str(security_id),
+            "qty": str(qty),
+            "entry_date": entry_date,
+            "entry_price": f"{entry_price:.2f}",
+            "exit_date": "",
+            "exit_price": "",
+            "status": "OPEN",
+            "pnl": "",
+            "pnl_pct": "",
+            "exit_reason": "",
+        }
+    )
+    write_trade_log(rows)
+
+
+def close_trade_log(
+    trade_id: str | None,
+    symbol: str,
+    qty: int,
+    entry_date: str,
+    entry_price: float,
+    exit_date: str,
+    exit_price: float,
+    exit_reason: str,
+) -> None:
+    pnl = (exit_price - entry_price) * qty
+    pnl_pct = ((exit_price - entry_price) / entry_price * 100.0) if entry_price else 0.0
+
+    rows = load_trade_log()
+    updated = False
+    for r in reversed(rows):
+        matches_id = bool(trade_id) and r.get("trade_id") == trade_id
+        matches_open_sym = (not trade_id) and r.get("symbol") == symbol and r.get("status") == "OPEN"
+        if matches_id or matches_open_sym:
+            r["exit_date"] = exit_date
+            r["exit_price"] = f"{exit_price:.2f}"
+            r["status"] = "CLOSED"
+            r["pnl"] = f"{pnl:.2f}"
+            r["pnl_pct"] = f"{pnl_pct:.2f}"
+            r["exit_reason"] = exit_reason
+            updated = True
+            break
+
+    if not updated:
+        rows.append(
+            {
+                "trade_id": trade_id or f"trd-{symbol}-{exit_date}",
+                "symbol": symbol,
+                "security_id": "",
+                "qty": str(qty),
+                "entry_date": entry_date,
+                "entry_price": f"{entry_price:.2f}" if entry_price else "",
+                "exit_date": exit_date,
+                "exit_price": f"{exit_price:.2f}",
+                "status": "CLOSED",
+                "pnl": f"{pnl:.2f}" if entry_price else "",
+                "pnl_pct": f"{pnl_pct:.2f}" if entry_price else "",
+                "exit_reason": exit_reason,
+            }
+        )
+
+    write_trade_log(rows)
+
+
 def load_state() -> dict:
     if not STATE_PATH.exists():
         return {"active_trade": None}
@@ -334,7 +442,9 @@ def main() -> None:
 
     if trade:
         sym = trade["symbol"]
-        entry_date_str = trade.get("entry_date")
+        entry_date_str = trade.get("entry_date", "")
+        entry_price = float(trade.get("entry_price", 0.0) or 0.0)
+        qty = int(trade.get("qty", 0))
         prev_days_held = int(trade.get("days_held", 0))
         close_series = close_series_map.get(sym)
 
@@ -346,17 +456,44 @@ def main() -> None:
         trade["days_held"] = days_held
 
         row = df[df["symbol"] == sym] if not df.empty else pd.DataFrame()
-        exit_hit = days_held >= max_hold_days
+        sma_exit = False
+        exit_price = entry_price
         if not row.empty:
-            exit_hit = exit_hit or (float(row.iloc[0]["close"]) > float(row.iloc[0]["sma"]))
+            exit_price = float(row.iloc[0]["close"])
+            sma_exit = exit_price > float(row.iloc[0]["sma"])
+        elif close_series is not None and not close_series.empty:
+            exit_price = float(close_series.iloc[-1])
+
+        hold_exit = days_held >= max_hold_days
+        exit_hit = hold_exit or sma_exit
+
+        if hold_exit and sma_exit:
+            exit_reason = "BOTH"
+        elif sma_exit:
+            exit_reason = "SMA_EXIT"
+        elif hold_exit:
+            exit_reason = "MAX_HOLD_DAYS"
+        else:
+            exit_reason = ""
 
         print(
             f"[EXIT_CHECK] {sym} entry_date={entry_date_str} "
             f"days_held={days_held} max_hold_days={max_hold_days} exit_hit={exit_hit}"
         )
         if exit_hit:
-            place_cnc_order(client_id, trade["security_id"], "SELL", int(trade["qty"]), dry_run)
+            place_cnc_order(client_id, trade["security_id"], "SELL", qty, dry_run)
             if not dry_run:
+                exit_date_ist = datetime.now(IST).strftime("%Y-%m-%d")
+                close_trade_log(
+                    trade_id=trade.get("trade_id"),
+                    symbol=sym,
+                    qty=qty,
+                    entry_date=entry_date_str,
+                    entry_price=entry_price,
+                    exit_date=exit_date_ist,
+                    exit_price=exit_price,
+                    exit_reason=exit_reason,
+                )
                 state["active_trade"] = None
         save_state(state)
         return
@@ -375,21 +512,34 @@ def main() -> None:
         if not sec_id:
             continue
         qty = test_qty if test_qty > 0 else max(1, int(capital // row["close"]))
+        entry_price = float(row["close"])
+        entry_date_ist = datetime.now(IST).strftime("%Y-%m-%d")
+        trade_id = f"trd-{sym}-{int(datetime.now(timezone.utc).timestamp())}"
+
         print(
-            f"[SIGNAL] BUY {sym} (sec_id={sec_id}) close={row['close']:.2f} "
+            f"[SIGNAL] BUY {sym} (sec_id={sec_id}) close={entry_price:.2f} "
             f"ema{ema_period}={row['ema']:.2f} rsi{rsi_period}={row['rsi']:.2f} qty={qty}"
         )
         place_cnc_order(client_id, sec_id, "BUY", qty, dry_run)
         if not dry_run:
             state["active_trade"] = {
+                "trade_id": trade_id,
                 "symbol": sym,
                 "security_id": sec_id,
                 "qty": qty,
-                "entry_price": float(row["close"]),
-                "entry_date": datetime.now(IST).strftime("%Y-%m-%d"),
+                "entry_price": entry_price,
+                "entry_date": entry_date_ist,
                 "days_held": 0,
             }
             save_state(state)
+            append_open_trade_log(
+                trade_id=trade_id,
+                symbol=sym,
+                security_id=sec_id,
+                qty=qty,
+                entry_date=entry_date_ist,
+                entry_price=entry_price,
+            )
         break
 
 
