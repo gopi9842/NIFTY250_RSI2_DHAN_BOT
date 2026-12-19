@@ -9,6 +9,7 @@ import requests
 import yfinance as yf
 
 DHAN_BASE = "https://api.dhan.co/v2"
+CONFIG_PATH = Path("bot_config.txt")
 STATE_PATH = Path("active_trade_state.json")
 SCRIP_PATH = Path("data/dhan_scrip_master.csv")
 
@@ -19,8 +20,36 @@ SYMBOL_FILE_CANDIDATES = [
     Path("nifty250_symbols.txt"),
 ]
 
-CAPITAL = float(os.getenv("CAPITAL", "25000"))
-MAX_HOLD_DAYS = int(os.getenv("MAX_HOLD_DAYS", "5"))
+DEFAULT_CONFIG = {
+    "CAPITAL": "25000",
+    "MAX_HOLD_DAYS": "5",
+    "TEST_QTY": "0",
+    "EMA_PERIOD": "200",
+    "SMA_EXIT_PERIOD": "5",
+    "RSI_PERIOD": "2",
+    "RSI_BUY_THRESHOLD": "10",
+    "YF_PERIOD": "1y",
+    "YF_INTERVAL": "1d",
+}
+
+
+def load_config(path: Path = CONFIG_PATH) -> dict[str, str]:
+    cfg = dict(DEFAULT_CONFIG)
+    if path.exists():
+        for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip().upper()
+            value = value.strip().strip('"').strip("'")
+            if key:
+                cfg[key] = value
+    for key in list(cfg.keys()):
+        env_val = os.getenv(key, "").strip()
+        if env_val != "":
+            cfg[key] = env_val
+    return cfg
 
 
 def dhan_proxies() -> dict | None:
@@ -75,7 +104,11 @@ def load_symbols() -> list[str]:
         if path.suffix.lower() == ".csv":
             df = pd.read_csv(path)
             col = next(
-                (c for c in ("Symbol", "SYMBOL", "Ticker", "TICKER", "SYMBOL_NAME") if c in df.columns),
+                (
+                    c
+                    for c in ("Symbol", "SYMBOL", "Ticker", "TICKER", "SYMBOL_NAME")
+                    if c in df.columns
+                ),
                 None,
             )
             if col:
@@ -89,7 +122,7 @@ def load_symbols() -> list[str]:
         else:
             symbols = [
                 line.strip().upper()
-                for line in path.read_text(encoding="utf-8").splitlines()
+                for line in path.read_text(encoding="utf-8-sig").splitlines()
                 if line.strip() and not line.strip().startswith("#")
             ]
             print(f"[SYMBOLS] Loaded {len(symbols)} symbols from {path}.")
@@ -103,7 +136,7 @@ def load_security_map() -> dict[str, str]:
     if not SCRIP_PATH.exists():
         print(f"[SCRIP] Missing {SCRIP_PATH}.")
         return mapping
-    with SCRIP_PATH.open("r", encoding="utf-8", newline="") as f:
+    with SCRIP_PATH.open("r", encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
             exch = (row.get("EXCH_ID") or row.get("SEM_EXM_EXCH_ID") or "").strip()
             seg = (row.get("SEGMENT") or row.get("SEM_SEGMENT") or "").strip()
@@ -132,19 +165,27 @@ def compute_rsi(series: pd.Series, period: int = 2) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 
-def fetch_indicators(symbols: list[str]) -> pd.DataFrame:
+def fetch_indicators(
+    symbols: list[str],
+    ema_period: int,
+    sma_exit_period: int,
+    rsi_period: int,
+    yf_period: str,
+    yf_interval: str,
+) -> pd.DataFrame:
     if not symbols:
         return pd.DataFrame()
     tickers = [f"{s}.NS" for s in symbols]
     data = yf.download(
         tickers,
-        period="1y",
-        interval="1d",
+        period=yf_period,
+        interval=yf_interval,
         group_by="ticker",
         auto_adjust=True,
         threads=True,
         progress=False,
     )
+    min_bars = max(ema_period + 5, sma_exit_period + 2, rsi_period + 3)
     rows = []
     for sym in symbols:
         tk = f"{sym}.NS"
@@ -155,18 +196,18 @@ def fetch_indicators(symbols: list[str]) -> pd.DataFrame:
         if df is None or df.empty or "Close" not in df:
             continue
         close = df["Close"].dropna()
-        if len(close) < 205:
+        if len(close) < min_bars:
             continue
-        ema200 = close.ewm(span=200, adjust=False).mean().iloc[-1]
-        sma5 = close.rolling(5).mean().iloc[-1]
-        rsi2 = compute_rsi(close, 2).iloc[-1]
+        ema_val = close.ewm(span=ema_period, adjust=False).mean().iloc[-1]
+        sma_val = close.rolling(sma_exit_period).mean().iloc[-1]
+        rsi_val = compute_rsi(close, rsi_period).iloc[-1]
         rows.append(
             {
                 "symbol": sym,
                 "close": float(close.iloc[-1]),
-                "ema200": float(ema200),
-                "sma5": float(sma5),
-                "rsi2": float(rsi2),
+                "ema": float(ema_val),
+                "sma": float(sma_val),
+                "rsi": float(rsi_val),
             }
         )
     return pd.DataFrame(rows)
@@ -220,9 +261,26 @@ def save_state(state: dict) -> None:
 
 
 def main() -> None:
+    cfg = load_config()
     dry_run = os.getenv("DRY_RUN", "true").lower() != "false"
     client_id = os.getenv("DHAN_CLIENT_ID", "").strip()
-    print(f"[MODE] DRY_RUN={dry_run}, CAPITAL={CAPITAL}, MAX_HOLD_DAYS={MAX_HOLD_DAYS}")
+
+    capital = float(cfg["CAPITAL"])
+    max_hold_days = int(cfg["MAX_HOLD_DAYS"])
+    test_qty = int(cfg["TEST_QTY"])
+    ema_period = int(cfg["EMA_PERIOD"])
+    sma_exit_period = int(cfg["SMA_EXIT_PERIOD"])
+    rsi_period = int(cfg["RSI_PERIOD"])
+    rsi_buy_threshold = float(cfg["RSI_BUY_THRESHOLD"])
+    yf_period = cfg["YF_PERIOD"]
+    yf_interval = cfg["YF_INTERVAL"]
+
+    print(
+        f"[CONFIG] source={CONFIG_PATH} (exists={CONFIG_PATH.exists()}) "
+        f"DRY_RUN={dry_run}, CAPITAL={capital}, MAX_HOLD_DAYS={max_hold_days}, "
+        f"TEST_QTY={test_qty}, EMA={ema_period}, SMA_EXIT={sma_exit_period}, "
+        f"RSI({rsi_period})<{rsi_buy_threshold}"
+    )
 
     verify_egress_ip()
     verify_dhan_auth()
@@ -231,7 +289,14 @@ def main() -> None:
     sec_map = load_security_map()
     print(f"[SCAN] Loaded {len(symbols)} symbols, mapped {len(sec_map)} NSE equity IDs.")
 
-    df = fetch_indicators(symbols)
+    df = fetch_indicators(
+        symbols=symbols,
+        ema_period=ema_period,
+        sma_exit_period=sma_exit_period,
+        rsi_period=rsi_period,
+        yf_period=yf_period,
+        yf_interval=yf_interval,
+    )
     state = load_state()
     trade = state.get("active_trade")
 
@@ -239,9 +304,9 @@ def main() -> None:
         sym = trade["symbol"]
         trade["days_held"] = int(trade.get("days_held", 0)) + 1
         row = df[df["symbol"] == sym] if not df.empty else pd.DataFrame()
-        exit_hit = trade["days_held"] >= MAX_HOLD_DAYS
+        exit_hit = trade["days_held"] >= max_hold_days
         if not row.empty:
-            exit_hit = exit_hit or (float(row.iloc[0]["close"]) > float(row.iloc[0]["sma5"]))
+            exit_hit = exit_hit or (float(row.iloc[0]["close"]) > float(row.iloc[0]["sma"]))
         print(f"[EXIT_CHECK] {sym} days_held={trade['days_held']} exit_hit={exit_hit}")
         if exit_hit:
             place_cnc_order(client_id, trade["security_id"], "SELL", int(trade["qty"]), dry_run)
@@ -254,17 +319,19 @@ def main() -> None:
         print("[SCAN] No indicator rows available.")
         return
 
-    candidates = df[(df["close"] > df["ema200"]) & (df["rsi2"] < 10)].sort_values("rsi2")
+    candidates = df[
+        (df["close"] > df["ema"]) & (df["rsi"] < rsi_buy_threshold)
+    ].sort_values("rsi")
     print(f"[SCAN] Candidates found: {len(candidates)}")
     for _, row in candidates.iterrows():
         sym = row["symbol"]
         sec_id = sec_map.get(sym)
         if not sec_id:
             continue
-        qty = max(1, int(CAPITAL // row["close"]))
+        qty = test_qty if test_qty > 0 else max(1, int(capital // row["close"]))
         print(
             f"[SIGNAL] BUY {sym} (sec_id={sec_id}) close={row['close']:.2f} "
-            f"ema200={row['ema200']:.2f} rsi2={row['rsi2']:.2f} qty={qty}"
+            f"ema{ema_period}={row['ema']:.2f} rsi{rsi_period}={row['rsi']:.2f} qty={qty}"
         )
         place_cnc_order(client_id, sec_id, "BUY", qty, dry_run)
         if not dry_run:
