@@ -1,0 +1,62 @@
+name: Nifty 250 RSI2 Dhan Bot
+
+on:
+  schedule:
+    - cron: "50 9 * * 1-5"   # 15:20 IST Mon-Fri
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run without placing orders (true/false)"
+        required: false
+        default: "true"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nifty250-dhan-bot
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download Dhan scrip master
+        run: |
+          mkdir -p data
+          curl -fsSL "https://images.dhan.co/api-data/scrip-master.csv" -o data/dhan_scrip_master.csv
+
+      - name: Run scanner and executor
+        env:
+          DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
+          DHAN_ACCESS_TOKEN: ${{ secrets.DHAN_ACCESS_TOKEN }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+          DRY_RUN: ${{ inputs.dry_run || 'true' }}
+        run: |
+          if [ "$DRY_RUN" = "false" ] && [ -z "$PROXY_URL" ]; then
+            echo "ERROR: PROXY_URL is required for live Dhan orders."
+            exit 1
+          fi
+          python dhan_bot.py
+
+      - name: Commit state changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add active_trade_state.json
+          if ! git diff --staged --quiet; then
+            git commit -m "Update active_trade_state.json [skip ci]"
+            git push
+          fi
