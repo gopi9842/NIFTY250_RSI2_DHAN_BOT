@@ -36,7 +36,9 @@ jobs:
       - name: Download Dhan scrip master
         run: |
           mkdir -p data
-          curl -fsSL "https://images.dhan.co/api-data/scrip-master.csv" -o data/dhan_scrip_master.csv
+          mkdir -p data
+          curl -fsSL -A "Mozilla/5.0" "https://images.dhan.co/api-data/api-scrip-master.csv" -o data/dhan_scrip_master.csv \
+            || curl -fsSL -A "Mozilla/5.0" "https://images.dhan.co/api-data/scrip-master.csv" -o data/dhan_scrip_master.csv
 
       - name: Run scanner and executor
         env:
