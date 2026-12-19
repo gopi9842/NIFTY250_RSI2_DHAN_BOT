@@ -244,7 +244,9 @@ def place_cnc_order(
         proxies=dhan_proxies(),
         timeout=20,
     )
-    resp.raise_for_status()
+    if not resp.ok:
+        print(f"[DHAN_ERROR] status={resp.status_code} body={resp.text}")
+        resp.raise_for_status()
     result = resp.json()
     print(f"[LIVE_ORDER] {side} {qty} sec_id={security_id} -> {result}")
     return result
