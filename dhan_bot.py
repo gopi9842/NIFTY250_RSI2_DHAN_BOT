@@ -1,0 +1,284 @@
+import csv
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+
+DHAN_BASE = "https://api.dhan.co/v2"
+STATE_PATH = Path("active_trade_state.json")
+SCRIP_PATH = Path("data/dhan_scrip_master.csv")
+
+SYMBOL_FILE_CANDIDATES = [
+    Path("ind_niftylargemidcap250list.csv"),
+    Path("data/ind_niftylargemidcap250list.csv"),
+    Path("data/nifty250_symbols.txt"),
+    Path("nifty250_symbols.txt"),
+]
+
+CAPITAL = float(os.getenv("CAPITAL", "25000"))
+MAX_HOLD_DAYS = int(os.getenv("MAX_HOLD_DAYS", "5"))
+
+
+def dhan_proxies() -> dict | None:
+    proxy_url = os.getenv("PROXY_URL", "").strip()
+    return {"http": proxy_url, "https": proxy_url} if proxy_url else None
+
+
+def dhan_headers() -> dict:
+    token = os.getenv("DHAN_ACCESS_TOKEN", "").strip()
+    return {
+        "access-token": token,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+
+def verify_egress_ip() -> str | None:
+    proxies = dhan_proxies()
+    if not proxies:
+        print("[IP] No PROXY_URL set; using runner direct IP.")
+        return None
+    resp = requests.get("https://api.ipify.org", proxies=proxies, timeout=15)
+    resp.raise_for_status()
+    ip = resp.text.strip()
+    print(f"[IP] Dhan proxy egress IPv4: {ip}")
+    return ip
+
+
+def verify_dhan_auth() -> None:
+    token = os.getenv("DHAN_ACCESS_TOKEN", "").strip()
+    if not token:
+        print("[AUTH] DHAN_ACCESS_TOKEN not set; skipping read-only check.")
+        return
+    try:
+        resp = requests.get(
+            f"{DHAN_BASE}/fundlimit",
+            headers=dhan_headers(),
+            proxies=dhan_proxies(),
+            timeout=20,
+        )
+        print(f"[AUTH] Dhan /fundlimit status: {resp.status_code}")
+        if resp.status_code >= 400:
+            print(f"[AUTH] Response body: {resp.text[:300]}")
+    except Exception as exc:
+        print(f"[AUTH] Read-only check error: {exc}")
+
+
+def load_symbols() -> list[str]:
+    for path in SYMBOL_FILE_CANDIDATES:
+        if not path.exists():
+            continue
+        if path.suffix.lower() == ".csv":
+            df = pd.read_csv(path)
+            col = next(
+                (c for c in ("Symbol", "SYMBOL", "Ticker", "TICKER", "SYMBOL_NAME") if c in df.columns),
+                None,
+            )
+            if col:
+                symbols = [
+                    str(s).strip().upper()
+                    for s in df[col].dropna().tolist()
+                    if str(s).strip()
+                ]
+                print(f"[SYMBOLS] Loaded {len(symbols)} symbols from {path} (column: {col}).")
+                return symbols
+        else:
+            symbols = [
+                line.strip().upper()
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            ]
+            print(f"[SYMBOLS] Loaded {len(symbols)} symbols from {path}.")
+            return symbols
+    print("[SYMBOLS] No symbol list file found.")
+    return []
+
+
+def load_security_map() -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    if not SCRIP_PATH.exists():
+        print(f"[SCRIP] Missing {SCRIP_PATH}.")
+        return mapping
+    with SCRIP_PATH.open("r", encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            exch = (row.get("EXCH_ID") or row.get("SEM_EXM_EXCH_ID") or "").strip()
+            seg = (row.get("SEGMENT") or row.get("SEM_SEGMENT") or "").strip()
+            if exch in {"NSE", "NSE_EQ"} and seg in {"E", "EQ"}:
+                sym = (
+                    row.get("SYMBOL_NAME")
+                    or row.get("TRADING_SYMBOL")
+                    or row.get("SEM_TRADING_SYMBOL")
+                    or ""
+                ).strip().upper()
+                sec_id = (
+                    row.get("SECURITY_ID")
+                    or row.get("SEM_SMST_SECURITY_ID")
+                    or ""
+                ).strip()
+                if sym and sec_id:
+                    mapping[sym] = sec_id
+    return mapping
+
+
+def compute_rsi(series: pd.Series, period: int = 2) -> pd.Series:
+    delta = series.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    return 100 - (100 / (1 + rs))
+
+
+def fetch_indicators(symbols: list[str]) -> pd.DataFrame:
+    if not symbols:
+        return pd.DataFrame()
+    tickers = [f"{s}.NS" for s in symbols]
+    data = yf.download(
+        tickers,
+        period="1y",
+        interval="1d",
+        group_by="ticker",
+        auto_adjust=True,
+        threads=True,
+        progress=False,
+    )
+    rows = []
+    for sym in symbols:
+        tk = f"{sym}.NS"
+        try:
+            df = data[tk] if isinstance(data.columns, pd.MultiIndex) else data
+        except Exception:
+            continue
+        if df is None or df.empty or "Close" not in df:
+            continue
+        close = df["Close"].dropna()
+        if len(close) < 205:
+            continue
+        ema200 = close.ewm(span=200, adjust=False).mean().iloc[-1]
+        sma5 = close.rolling(5).mean().iloc[-1]
+        rsi2 = compute_rsi(close, 2).iloc[-1]
+        rows.append(
+            {
+                "symbol": sym,
+                "close": float(close.iloc[-1]),
+                "ema200": float(ema200),
+                "sma5": float(sma5),
+                "rsi2": float(rsi2),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def place_cnc_order(
+    client_id: str,
+    security_id: str,
+    side: str,
+    qty: int,
+    dry_run: bool,
+) -> dict:
+    corr_id = f"swing-{security_id}-{int(datetime.now(timezone.utc).timestamp())}"[:30]
+    payload = {
+        "dhanClientId": client_id,
+        "correlationId": corr_id,
+        "transactionType": side,
+        "exchangeSegment": "NSE_EQ",
+        "productType": "CNC",
+        "orderType": "MARKET",
+        "validity": "DAY",
+        "securityId": str(security_id),
+        "quantity": int(qty),
+        "price": 0,
+    }
+    if dry_run:
+        print(f"[DRY_RUN] {side} {qty} sec_id={security_id} (corr_id={corr_id})")
+        return {"dry_run": True}
+
+    resp = requests.post(
+        f"{DHAN_BASE}/orders",
+        headers=dhan_headers(),
+        json=payload,
+        proxies=dhan_proxies(),
+        timeout=20,
+    )
+    resp.raise_for_status()
+    result = resp.json()
+    print(f"[LIVE_ORDER] {side} {qty} sec_id={security_id} -> {result}")
+    return result
+
+
+def load_state() -> dict:
+    if not STATE_PATH.exists():
+        return {"active_trade": None}
+    return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+
+
+def save_state(state: dict) -> None:
+    STATE_PATH.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+
+def main() -> None:
+    dry_run = os.getenv("DRY_RUN", "true").lower() != "false"
+    client_id = os.getenv("DHAN_CLIENT_ID", "").strip()
+    print(f"[MODE] DRY_RUN={dry_run}, CAPITAL={CAPITAL}, MAX_HOLD_DAYS={MAX_HOLD_DAYS}")
+
+    verify_egress_ip()
+    verify_dhan_auth()
+
+    symbols = load_symbols()
+    sec_map = load_security_map()
+    print(f"[SCAN] Loaded {len(symbols)} symbols, mapped {len(sec_map)} NSE equity IDs.")
+
+    df = fetch_indicators(symbols)
+    state = load_state()
+    trade = state.get("active_trade")
+
+    if trade:
+        sym = trade["symbol"]
+        trade["days_held"] = int(trade.get("days_held", 0)) + 1
+        row = df[df["symbol"] == sym] if not df.empty else pd.DataFrame()
+        exit_hit = trade["days_held"] >= MAX_HOLD_DAYS
+        if not row.empty:
+            exit_hit = exit_hit or (float(row.iloc[0]["close"]) > float(row.iloc[0]["sma5"]))
+        print(f"[EXIT_CHECK] {sym} days_held={trade['days_held']} exit_hit={exit_hit}")
+        if exit_hit:
+            place_cnc_order(client_id, trade["security_id"], "SELL", int(trade["qty"]), dry_run)
+            if not dry_run:
+                state["active_trade"] = None
+        save_state(state)
+        return
+
+    if df.empty:
+        print("[SCAN] No indicator rows available.")
+        return
+
+    candidates = df[(df["close"] > df["ema200"]) & (df["rsi2"] < 10)].sort_values("rsi2")
+    print(f"[SCAN] Candidates found: {len(candidates)}")
+    for _, row in candidates.iterrows():
+        sym = row["symbol"]
+        sec_id = sec_map.get(sym)
+        if not sec_id:
+            continue
+        qty = max(1, int(CAPITAL // row["close"]))
+        print(
+            f"[SIGNAL] BUY {sym} (sec_id={sec_id}) close={row['close']:.2f} "
+            f"ema200={row['ema200']:.2f} rsi2={row['rsi2']:.2f} qty={qty}"
+        )
+        place_cnc_order(client_id, sec_id, "BUY", qty, dry_run)
+        if not dry_run:
+            state["active_trade"] = {
+                "symbol": sym,
+                "security_id": sec_id,
+                "qty": qty,
+                "entry_price": float(row["close"]),
+                "entry_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                "days_held": 0,
+            }
+            save_state(state)
+        break
+
+
+if __name__ == "__main__":
+    main()
