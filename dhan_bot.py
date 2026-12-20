@@ -82,6 +82,16 @@ def passes_schedule_gate(cfg: dict[str, str]) -> bool:
         print(f"[GATE] Weekend ({now_ist.strftime('%A')}); skipping scheduled run.")
         return False
 
+    holidays = {
+        item.strip()
+        for item in cfg.get("NSE_HOLIDAYS", "").split(",")
+        if item.strip()
+    }
+    today_str = now_ist.strftime("%Y-%m-%d")
+    if today_str in holidays:
+        print(f"[GATE] NSE holiday ({today_str}); skipping scheduled run.")
+        return False
+
     run_time_str = cfg.get("RUN_TIME_IST", "09:15").strip()
     window_mins = float(cfg.get("RUN_WINDOW_MINUTES", "60"))
     try:
