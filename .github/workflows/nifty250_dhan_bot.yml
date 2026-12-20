@@ -30,7 +30,9 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          pip install pyotp
 
       - name: Download Dhan scrip master
         run: |
@@ -42,6 +44,8 @@ jobs:
         env:
           DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
           DHAN_ACCESS_TOKEN: ${{ secrets.DHAN_ACCESS_TOKEN }}
+          DHAN_PIN: ${{ secrets.DHAN_PIN }}
+          DHAN_TOTP_SECRET: ${{ secrets.DHAN_TOTP_SECRET }}
           PROXY_URL: ${{ secrets.PROXY_URL }}
           DRY_RUN: ${{ inputs.dry_run }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
