@@ -44,24 +44,6 @@ TRADE_LOG_COLUMNS = (
     "exit_reason",
 )
 
-DEFAULT_CONFIG: dict[str, str] = {
-    "DRY_RUN": "false",
-    "RUN_TIME_IST": "09:15",
-    "RUN_WINDOW_MINUTES": "60",
-    "ONLY_WEEKDAYS": "true",
-    "DROP_INCOMPLETE_TODAY_BAR": "true",
-    "NSE_HOLIDAYS": "",
-    "CAPITAL": "25000",
-    "MAX_HOLD_DAYS": "5",
-    "TEST_QTY": "0",
-    "EMA_PERIOD": "200",
-    "SMA_EXIT_PERIOD": "5",
-    "RSI_PERIOD": "2",
-    "RSI_BUY_THRESHOLD": "10",
-    "YF_PERIOD": "1y",
-    "YF_INTERVAL": "1d",
-}
-
 
 @dataclass(frozen=True)
 class StrategyConfig:
@@ -80,6 +62,9 @@ class StrategyConfig:
     rsi_buy_threshold: float
     yf_period: str
     yf_interval: str
+    index_filter_enabled: bool
+    index_symbol: str
+    index_ema_period: int
 
 
 def parse_bool(value: str | None, default: bool = False) -> bool:
@@ -99,7 +84,7 @@ def resolve_dry_run(raw_cfg: dict[str, str]) -> bool:
 
 
 def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
-    raw = dict(DEFAULT_CONFIG)
+    raw: dict[str, str] = {}
     if path.exists():
         for line in path.read_text(encoding="utf-8-sig").splitlines():
             s = line.strip()
@@ -111,9 +96,25 @@ def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
             if key:
                 raw[key] = val
 
-    for key in list(raw):
-        if key == "DRY_RUN":
-            continue
+    for key in (
+        "RUN_TIME_IST",
+        "RUN_WINDOW_MINUTES",
+        "ONLY_WEEKDAYS",
+        "DROP_INCOMPLETE_TODAY_BAR",
+        "NSE_HOLIDAYS",
+        "CAPITAL",
+        "MAX_HOLD_DAYS",
+        "TEST_QTY",
+        "EMA_PERIOD",
+        "SMA_EXIT_PERIOD",
+        "RSI_PERIOD",
+        "RSI_BUY_THRESHOLD",
+        "YF_PERIOD",
+        "YF_INTERVAL",
+        "INDEX_FILTER_ENABLED",
+        "INDEX_SYMBOL",
+        "INDEX_EMA_PERIOD",
+    ):
         env_val = os.getenv(key, "").strip()
         if env_val:
             raw[key] = env_val
@@ -123,20 +124,23 @@ def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
     )
     return StrategyConfig(
         dry_run=resolve_dry_run(raw),
-        run_time_ist=raw["RUN_TIME_IST"].strip(),
-        run_window_minutes=float(raw["RUN_WINDOW_MINUTES"]),
-        only_weekdays=parse_bool(raw["ONLY_WEEKDAYS"], default=True),
-        drop_incomplete_today_bar=parse_bool(raw["DROP_INCOMPLETE_TODAY_BAR"], default=True),
+        run_time_ist=raw.get("RUN_TIME_IST", "09:15").strip(),
+        run_window_minutes=float(raw.get("RUN_WINDOW_MINUTES", "60")),
+        only_weekdays=parse_bool(raw.get("ONLY_WEEKDAYS"), default=True),
+        drop_incomplete_today_bar=parse_bool(raw.get("DROP_INCOMPLETE_TODAY_BAR"), default=True),
         nse_holidays=holidays,
-        capital=float(raw["CAPITAL"]),
-        max_hold_days=int(raw["MAX_HOLD_DAYS"]),
-        test_qty=int(raw["TEST_QTY"]),
-        ema_period=int(raw["EMA_PERIOD"]),
-        sma_exit_period=int(raw["SMA_EXIT_PERIOD"]),
-        rsi_period=int(raw["RSI_PERIOD"]),
-        rsi_buy_threshold=float(raw["RSI_BUY_THRESHOLD"]),
-        yf_period=raw["YF_PERIOD"].strip(),
-        yf_interval=raw["YF_INTERVAL"].strip(),
+        capital=float(raw.get("CAPITAL", "50000")),
+        max_hold_days=int(raw.get("MAX_HOLD_DAYS", "5")),
+        test_qty=int(raw.get("TEST_QTY", "1")),
+        ema_period=int(raw.get("EMA_PERIOD", "200")),
+        sma_exit_period=int(raw.get("SMA_EXIT_PERIOD", "5")),
+        rsi_period=int(raw.get("RSI_PERIOD", "2")),
+        rsi_buy_threshold=float(raw.get("RSI_BUY_THRESHOLD", "10")),
+        yf_period=raw.get("YF_PERIOD", "1y").strip(),
+        yf_interval=raw.get("YF_INTERVAL", "1d").strip(),
+        index_filter_enabled=parse_bool(raw.get("INDEX_FILTER_ENABLED"), default=True),
+        index_symbol=raw.get("INDEX_SYMBOL", "^NSEI").strip() or "^NSEI",
+        index_ema_period=int(raw.get("INDEX_EMA_PERIOD", "100")),
     )
 
 
@@ -308,6 +312,58 @@ def compute_rsi(series: pd.Series, period: int = 2) -> pd.Series:
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
     return 100 - (100 / (1 + rs))
+
+
+def fetch_index_regime(cfg: StrategyConfig) -> tuple[bool, str]:
+    """Return (allowed, summary) for the index EMA entry gate (fail-closed on errors)."""
+    if not cfg.index_filter_enabled:
+        print("[REGIME] Index filter disabled; allowing entries.")
+        return True, "disabled"
+
+    period = cfg.yf_period if cfg.yf_period not in {"3mo", "6mo", "1y"} else "2y"
+    try:
+        raw = yf.download(
+            cfg.index_symbol,
+            period=period,
+            interval=cfg.yf_interval,
+            auto_adjust=True,
+            progress=False,
+        )
+    except Exception as exc:
+        msg = f"fetch_error ({exc})"
+        print(f"[REGIME] BLOCK {cfg.index_symbol}: {msg}")
+        return False, msg
+
+    if raw is None or raw.empty or "Close" not in raw:
+        msg = "empty_data"
+        print(f"[REGIME] BLOCK {cfg.index_symbol}: {msg}")
+        return False, msg
+
+    close = raw["Close"].squeeze().dropna()
+    if close.empty:
+        msg = "empty_close"
+        print(f"[REGIME] BLOCK {cfg.index_symbol}: {msg}")
+        return False, msg
+
+    if cfg.drop_incomplete_today_bar:
+        today_ist = datetime.now(IST).date()
+        idx = pd.DatetimeIndex(close.index)
+        last_date = idx[-1].tz_convert(IST).date() if idx.tz is not None else idx[-1].date()
+        if last_date == today_ist:
+            close = close.iloc[:-1]
+
+    min_bars = cfg.index_ema_period + 5
+    if len(close) < min_bars:
+        msg = f"insufficient_bars ({len(close)} < {min_bars})"
+        print(f"[REGIME] BLOCK {cfg.index_symbol}: {msg}")
+        return False, msg
+
+    last_close = float(close.iloc[-1])
+    ema_val = float(close.ewm(span=cfg.index_ema_period, adjust=False).mean().iloc[-1])
+    allowed = last_close > ema_val
+    info = f"{cfg.index_symbol} close={last_close:.2f} vs ema{cfg.index_ema_period}={ema_val:.2f}"
+    print(f"[REGIME] {'PASS' if allowed else 'BLOCK'}: {info}")
+    return allowed, info
 
 
 def fetch_indicators(symbols: list[str], cfg: StrategyConfig) -> tuple[pd.DataFrame, dict[str, pd.Series]]:
@@ -558,7 +614,15 @@ def handle_entries(
     state: dict[str, Any],
     df: pd.DataFrame,
     sec_map: dict[str, str],
+    index_filter_ok: bool = True,
 ) -> None:
+    if not index_filter_ok:
+        print(
+            f"[SCAN] Blocked by index regime filter "
+            f"({cfg.index_symbol} > EMA{cfg.index_ema_period}); skipping entries."
+        )
+        return
+
     if df.empty:
         print("[SCAN] No indicator rows available.")
         return
@@ -618,7 +682,8 @@ def main() -> None:
         f"DROP_TODAY_BAR={cfg.drop_incomplete_today_bar}, CAPITAL={cfg.capital}, "
         f"MAX_HOLD_DAYS={cfg.max_hold_days}, TEST_QTY={cfg.test_qty}, "
         f"EMA={cfg.ema_period}, SMA_EXIT={cfg.sma_exit_period}, "
-        f"RSI({cfg.rsi_period})<{cfg.rsi_buy_threshold}"
+        f"RSI({cfg.rsi_period})<{cfg.rsi_buy_threshold}, "
+        f"INDEX_FILTER={cfg.index_filter_enabled}({cfg.index_symbol}>EMA{cfg.index_ema_period})"
     )
 
     client.verify_egress_ip()
@@ -635,7 +700,8 @@ def main() -> None:
     if trade:
         handle_active_trade(client, cfg, state, trade, df, close_series_map, sec_map)
     else:
-        handle_entries(client, cfg, state, df, sec_map)
+        index_filter_ok, _ = fetch_index_regime(cfg)
+        handle_entries(client, cfg, state, df, sec_map, index_filter_ok=index_filter_ok)
 
 
 if __name__ == "__main__":
