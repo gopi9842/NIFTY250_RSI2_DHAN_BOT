@@ -1,22 +1,35 @@
+from __future__ import annotations
+
 import csv
 import json
 import os
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
+
 import numpy as np
 import pandas as pd
 import requests
 import yfinance as yf
 
 DHAN_BASE = "https://api.dhan.co/v2"
+IST = ZoneInfo("Asia/Kolkata")
+
 CONFIG_PATH = Path("bot_config.txt")
 STATE_PATH = Path("active_trade_state.json")
 TRADE_LOG_PATH = Path("trade_log.csv")
 SCRIP_PATH = Path("data/dhan_scrip_master.csv")
-IST = ZoneInfo("Asia/Kolkata")
 
-TRADE_LOG_COLUMNS = [
+SYMBOL_FILE_CANDIDATES = (
+    Path("ind_niftylargemidcap250list.csv"),
+    Path("data/ind_niftylargemidcap250list.csv"),
+    Path("data/nifty250_symbols.txt"),
+    Path("nifty250_symbols.txt"),
+)
+
+TRADE_LOG_COLUMNS = (
     "trade_id",
     "symbol",
     "security_id",
@@ -29,21 +42,15 @@ TRADE_LOG_COLUMNS = [
     "pnl",
     "pnl_pct",
     "exit_reason",
-]
+)
 
-SYMBOL_FILE_CANDIDATES = [
-    Path("ind_niftylargemidcap250list.csv"),
-    Path("data/ind_niftylargemidcap250list.csv"),
-    Path("data/nifty250_symbols.txt"),
-    Path("nifty250_symbols.txt"),
-]
-
-DEFAULT_CONFIG = {
+DEFAULT_CONFIG: dict[str, str] = {
     "DRY_RUN": "false",
     "RUN_TIME_IST": "09:15",
     "RUN_WINDOW_MINUTES": "60",
     "ONLY_WEEKDAYS": "true",
     "DROP_INCOMPLETE_TODAY_BAR": "true",
+    "NSE_HOLIDAYS": "",
     "CAPITAL": "25000",
     "MAX_HOLD_DAYS": "5",
     "TEST_QTY": "0",
@@ -56,6 +63,25 @@ DEFAULT_CONFIG = {
 }
 
 
+@dataclass(frozen=True)
+class StrategyConfig:
+    dry_run: bool
+    run_time_ist: str
+    run_window_minutes: float
+    only_weekdays: bool
+    drop_incomplete_today_bar: bool
+    nse_holidays: frozenset[str]
+    capital: float
+    max_hold_days: int
+    test_qty: int
+    ema_period: int
+    sma_exit_period: int
+    rsi_period: int
+    rsi_buy_threshold: float
+    yf_period: str
+    yf_interval: str
+
+
 def parse_bool(value: str | None, default: bool = False) -> bool:
     s = (value or "").strip().lower()
     if s in {"1", "true", "yes", "y", "on"}:
@@ -65,121 +91,167 @@ def parse_bool(value: str | None, default: bool = False) -> bool:
     return default
 
 
-def resolve_dry_run(cfg: dict[str, str]) -> bool:
+def resolve_dry_run(raw_cfg: dict[str, str]) -> bool:
     env_val = os.getenv("DRY_RUN", "").strip().lower()
     if env_val in {"true", "false"}:
         return env_val == "true"
-    return parse_bool(cfg.get("DRY_RUN"), default=False)
+    return parse_bool(raw_cfg.get("DRY_RUN"), default=False)
 
 
-def passes_schedule_gate(cfg: dict[str, str]) -> bool:
-    event_name = os.getenv("GITHUB_EVENT_NAME", "manual").strip().lower()
-    if event_name != "schedule":
+def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
+    raw = dict(DEFAULT_CONFIG)
+    if path.exists():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            key, val = s.split("=", 1)
+            key = key.strip().upper()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                raw[key] = val
+
+    for key in list(raw):
+        if key == "DRY_RUN":
+            continue
+        env_val = os.getenv(key, "").strip()
+        if env_val:
+            raw[key] = env_val
+
+    holidays = frozenset(
+        item.strip() for item in raw.get("NSE_HOLIDAYS", "").split(",") if item.strip()
+    )
+    return StrategyConfig(
+        dry_run=resolve_dry_run(raw),
+        run_time_ist=raw["RUN_TIME_IST"].strip(),
+        run_window_minutes=float(raw["RUN_WINDOW_MINUTES"]),
+        only_weekdays=parse_bool(raw["ONLY_WEEKDAYS"], default=True),
+        drop_incomplete_today_bar=parse_bool(raw["DROP_INCOMPLETE_TODAY_BAR"], default=True),
+        nse_holidays=holidays,
+        capital=float(raw["CAPITAL"]),
+        max_hold_days=int(raw["MAX_HOLD_DAYS"]),
+        test_qty=int(raw["TEST_QTY"]),
+        ema_period=int(raw["EMA_PERIOD"]),
+        sma_exit_period=int(raw["SMA_EXIT_PERIOD"]),
+        rsi_period=int(raw["RSI_PERIOD"]),
+        rsi_buy_threshold=float(raw["RSI_BUY_THRESHOLD"]),
+        yf_period=raw["YF_PERIOD"].strip(),
+        yf_interval=raw["YF_INTERVAL"].strip(),
+    )
+
+
+def passes_schedule_gate(cfg: StrategyConfig) -> bool:
+    if os.getenv("GITHUB_EVENT_NAME", "manual").strip().lower() != "schedule":
         return True
 
     now_ist = datetime.now(IST)
-    if parse_bool(cfg.get("ONLY_WEEKDAYS"), default=True) and now_ist.weekday() >= 5:
+    if cfg.only_weekdays and now_ist.weekday() >= 5:
         print(f"[GATE] Weekend ({now_ist.strftime('%A')}); skipping scheduled run.")
         return False
 
-    holidays = {
-        item.strip()
-        for item in cfg.get("NSE_HOLIDAYS", "").split(",")
-        if item.strip()
-    }
     today_str = now_ist.strftime("%Y-%m-%d")
-    if today_str in holidays:
+    if today_str in cfg.nse_holidays:
         print(f"[GATE] NSE holiday ({today_str}); skipping scheduled run.")
         return False
 
-    run_time_str = cfg.get("RUN_TIME_IST", "09:15").strip()
-    window_mins = float(cfg.get("RUN_WINDOW_MINUTES", "60"))
     try:
-        hh, mm = map(int, run_time_str.split(":", 1))
+        hh, mm = map(int, cfg.run_time_ist.split(":", 1))
         target = now_ist.replace(hour=hh, minute=mm, second=0, microsecond=0)
     except ValueError:
-        print(f"[GATE] Invalid RUN_TIME_IST='{run_time_str}'; allowing run.")
+        print(f"[GATE] Invalid RUN_TIME_IST='{cfg.run_time_ist}'; allowing run.")
         return True
 
     diff_mins = abs((now_ist - target).total_seconds()) / 60.0
-    if diff_mins > window_mins:
+    if diff_mins > cfg.run_window_minutes:
         print(
-            f"[GATE] Current IST={now_ist.strftime('%H:%M')} outside "
-            f"{run_time_str} +/-{window_mins:.0f}m window; skipping."
+            f"[GATE] IST={now_ist.strftime('%H:%M')} outside "
+            f"{cfg.run_time_ist} +/-{cfg.run_window_minutes:.0f}m; skipping."
         )
         return False
 
     print(
-        f"[GATE] Passed schedule check: IST={now_ist.strftime('%H:%M')} "
-        f"within {run_time_str} +/-{window_mins:.0f}m."
+        f"[GATE] Passed: IST={now_ist.strftime('%H:%M')} "
+        f"within {cfg.run_time_ist} +/-{cfg.run_window_minutes:.0f}m."
     )
     return True
 
 
-def load_config(path: Path = CONFIG_PATH) -> dict[str, str]:
-    cfg = dict(DEFAULT_CONFIG)
-    if path.exists():
-        for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip().upper()
-            value = value.strip().strip('"').strip("'")
-            if key:
-                cfg[key] = value
-    for key in list(cfg.keys()):
-        if key == "DRY_RUN":
-            continue
-        env_val = os.getenv(key, "").strip()
-        if env_val != "":
-            cfg[key] = env_val
-    return cfg
+class DhanClient:
+    def __init__(self, client_id: str, access_token: str, proxy_url: str) -> None:
+        self.client_id = client_id.strip()
+        self.access_token = access_token.strip()
+        self.proxy_url = proxy_url.strip()
+        self.proxies = {"http": self.proxy_url, "https": self.proxy_url} if self.proxy_url else None
 
+    def headers(self) -> dict[str, str]:
+        return {
+            "access-token": self.access_token,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
 
-def dhan_proxies() -> dict | None:
-    proxy_url = os.getenv("PROXY_URL", "").strip()
-    return {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    def verify_egress_ip(self) -> str | None:
+        if not self.proxies:
+            print("[IP] No PROXY_URL set; using runner direct IP.")
+            return None
+        resp = requests.get("https://api.ipify.org", proxies=self.proxies, timeout=15)
+        resp.raise_for_status()
+        ip = resp.text.strip()
+        print(f"[IP] Dhan proxy egress IPv4: {ip}")
+        return ip
 
+    def verify_auth(self) -> None:
+        if not self.access_token:
+            print("[AUTH] DHAN_ACCESS_TOKEN not set; skipping read-only check.")
+            return
+        try:
+            resp = requests.get(
+                f"{DHAN_BASE}/fundlimit",
+                headers=self.headers(),
+                proxies=self.proxies,
+                timeout=20,
+            )
+            print(f"[AUTH] Dhan /fundlimit status: {resp.status_code}")
+            if resp.status_code >= 400:
+                print(f"[AUTH] Response body: {resp.text[:300]}")
+        except Exception as exc:
+            print(f"[AUTH] Read-only check error: {exc}")
 
-def dhan_headers() -> dict:
-    token = os.getenv("DHAN_ACCESS_TOKEN", "").strip()
-    return {
-        "access-token": token,
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    }
+    def place_cnc_order(self, security_id: str, side: str, qty: int, dry_run: bool) -> dict[str, Any]:
+        sec_id = str(security_id or "").strip()
+        if not sec_id:
+            raise ValueError(f"Missing security_id for {side} order (qty={qty}).")
 
+        corr_id = f"swing-{sec_id}-{int(datetime.now(timezone.utc).timestamp())}"[:30]
+        if dry_run:
+            print(f"[DRY_RUN] {side} {qty} sec_id={sec_id} (corr_id={corr_id})")
+            return {"dry_run": True}
 
-def verify_egress_ip() -> str | None:
-    proxies = dhan_proxies()
-    if not proxies:
-        print("[IP] No PROXY_URL set; using runner direct IP.")
-        return None
-    resp = requests.get("https://api.ipify.org", proxies=proxies, timeout=15)
-    resp.raise_for_status()
-    ip = resp.text.strip()
-    print(f"[IP] Dhan proxy egress IPv4: {ip}")
-    return ip
-
-
-def verify_dhan_auth() -> None:
-    token = os.getenv("DHAN_ACCESS_TOKEN", "").strip()
-    if not token:
-        print("[AUTH] DHAN_ACCESS_TOKEN not set; skipping read-only check.")
-        return
-    try:
-        resp = requests.get(
-            f"{DHAN_BASE}/fundlimit",
-            headers=dhan_headers(),
-            proxies=dhan_proxies(),
+        payload = {
+            "dhanClientId": self.client_id,
+            "correlationId": corr_id,
+            "transactionType": side,
+            "exchangeSegment": "NSE_EQ",
+            "productType": "CNC",
+            "orderType": "MARKET",
+            "validity": "DAY",
+            "securityId": sec_id,
+            "quantity": int(qty),
+            "price": 0,
+        }
+        resp = requests.post(
+            f"{DHAN_BASE}/orders",
+            headers=self.headers(),
+            json=payload,
+            proxies=self.proxies,
             timeout=20,
         )
-        print(f"[AUTH] Dhan /fundlimit status: {resp.status_code}")
-        if resp.status_code >= 400:
-            print(f"[AUTH] Response body: {resp.text[:300]}")
-    except Exception as exc:
-        print(f"[AUTH] Read-only check error: {exc}")
+        if not resp.ok:
+            print(f"[DHAN_ERROR] status={resp.status_code} body={resp.text}")
+            resp.raise_for_status()
+        result = resp.json()
+        print(f"[LIVE_ORDER] {side} {qty} sec_id={sec_id} -> {result}")
+        return result
 
 
 def load_symbols() -> list[str]:
@@ -189,19 +261,11 @@ def load_symbols() -> list[str]:
         if path.suffix.lower() == ".csv":
             df = pd.read_csv(path)
             col = next(
-                (
-                    c
-                    for c in ("Symbol", "SYMBOL", "Ticker", "TICKER", "SYMBOL_NAME")
-                    if c in df.columns
-                ),
+                (c for c in ("Symbol", "SYMBOL", "Ticker", "TICKER", "SYMBOL_NAME") if c in df.columns),
                 None,
             )
             if col:
-                symbols = [
-                    str(s).strip().upper()
-                    for s in df[col].dropna().tolist()
-                    if str(s).strip()
-                ]
+                symbols = [str(s).strip().upper() for s in df[col].dropna().tolist() if str(s).strip()]
                 print(f"[SYMBOLS] Loaded {len(symbols)} symbols from {path} (column: {col}).")
                 return symbols
         else:
@@ -232,11 +296,7 @@ def load_security_map() -> dict[str, str]:
                     or row.get("SEM_TRADING_SYMBOL")
                     or ""
                 ).strip().upper()
-                sec_id = (
-                    row.get("SECURITY_ID")
-                    or row.get("SEM_SMST_SECURITY_ID")
-                    or ""
-                ).strip()
+                sec_id = (row.get("SECURITY_ID") or row.get("SEM_SMST_SECURITY_ID") or "").strip()
                 if sym and sec_id:
                     mapping[sym] = sec_id
     return mapping
@@ -250,30 +310,23 @@ def compute_rsi(series: pd.Series, period: int = 2) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 
-def fetch_indicators(
-    symbols: list[str],
-    ema_period: int,
-    sma_exit_period: int,
-    rsi_period: int,
-    yf_period: str,
-    yf_interval: str,
-    drop_incomplete_today_bar: bool = True,
-) -> tuple[pd.DataFrame, dict[str, pd.Series]]:
+def fetch_indicators(symbols: list[str], cfg: StrategyConfig) -> tuple[pd.DataFrame, dict[str, pd.Series]]:
     if not symbols:
         return pd.DataFrame(), {}
-    tickers = [f"{s}.NS" for s in symbols]
+
     data = yf.download(
-        tickers,
-        period=yf_period,
-        interval=yf_interval,
+        [f"{s}.NS" for s in symbols],
+        period=cfg.yf_period,
+        interval=cfg.yf_interval,
         group_by="ticker",
         auto_adjust=True,
         threads=True,
         progress=False,
     )
     today_ist = datetime.now(IST).date()
-    min_bars = max(ema_period + 5, sma_exit_period + 2, rsi_period + 3)
-    rows = []
+    min_bars = max(cfg.ema_period + 5, cfg.sma_exit_period + 2, cfg.rsi_period + 3)
+
+    rows: list[dict[str, Any]] = []
     close_series_map: dict[str, pd.Series] = {}
 
     for sym in symbols:
@@ -284,35 +337,33 @@ def fetch_indicators(
             continue
         if df is None or df.empty or "Close" not in df:
             continue
+
         close = df["Close"].dropna()
         if close.empty:
             continue
-        if drop_incomplete_today_bar:
-            last_dt = pd.to_datetime(close.index[-1])
-            last_date = (
-                last_dt.tz_convert(IST).date()
-                if getattr(last_dt, "tzinfo", None)
-                else last_dt.date()
-            )
+
+        if cfg.drop_incomplete_today_bar:
+            idx = pd.DatetimeIndex(close.index)
+            last_date = idx[-1].tz_convert(IST).date() if idx.tz is not None else idx[-1].date()
             if last_date == today_ist:
                 close = close.iloc[:-1]
         if close.empty:
             continue
+
         close_series_map[sym] = close
         if len(close) < min_bars:
             continue
-        ema_val = close.ewm(span=ema_period, adjust=False).mean().iloc[-1]
-        sma_val = close.rolling(sma_exit_period).mean().iloc[-1]
-        rsi_val = compute_rsi(close, rsi_period).iloc[-1]
+
         rows.append(
             {
                 "symbol": sym,
                 "close": float(close.iloc[-1]),
-                "ema": float(ema_val),
-                "sma": float(sma_val),
-                "rsi": float(rsi_val),
+                "ema": float(close.ewm(span=cfg.ema_period, adjust=False).mean().iloc[-1]),
+                "sma": float(close.rolling(cfg.sma_exit_period).mean().iloc[-1]),
+                "rsi": float(compute_rsi(close, cfg.rsi_period).iloc[-1]),
             }
         )
+
     return pd.DataFrame(rows), close_series_map
 
 
@@ -323,59 +374,16 @@ def elapsed_trading_days(
 ) -> int:
     if not entry_date_str:
         return fallback_days_held + 1
-
     try:
         entry_dt = date.fromisoformat(entry_date_str)
     except ValueError:
         return fallback_days_held + 1
 
     if close_series is not None and not close_series.empty:
-        bar_dates = pd.to_datetime(close_series.index).date
-        return int(sum(1 for d in bar_dates if d > entry_dt))
+        return int(sum(1 for d in pd.to_datetime(close_series.index).date if d > entry_dt))
 
     today_ist = datetime.now(IST).date()
-    if today_ist <= entry_dt:
-        return 0
-    return int(np.busday_count(entry_dt.isoformat(), today_ist.isoformat()))
-
-
-def place_cnc_order(
-    client_id: str,
-    security_id: str,
-    side: str,
-    qty: int,
-    dry_run: bool,
-) -> dict:
-    corr_id = f"swing-{security_id}-{int(datetime.now(timezone.utc).timestamp())}"[:30]
-    payload = {
-        "dhanClientId": client_id,
-        "correlationId": corr_id,
-        "transactionType": side,
-        "exchangeSegment": "NSE_EQ",
-        "productType": "CNC",
-        "orderType": "MARKET",
-        "validity": "DAY",
-        "securityId": str(security_id),
-        "quantity": int(qty),
-        "price": 0,
-    }
-    if dry_run:
-        print(f"[DRY_RUN] {side} {qty} sec_id={security_id} (corr_id={corr_id})")
-        return {"dry_run": True}
-
-    resp = requests.post(
-        f"{DHAN_BASE}/orders",
-        headers=dhan_headers(),
-        json=payload,
-        proxies=dhan_proxies(),
-        timeout=20,
-    )
-    if not resp.ok:
-        print(f"[DHAN_ERROR] status={resp.status_code} body={resp.text}")
-        resp.raise_for_status()
-    result = resp.json()
-    print(f"[LIVE_ORDER] {side} {qty} sec_id={security_id} -> {result}")
-    return result
+    return 0 if today_ist <= entry_dt else int(np.busday_count(entry_dt.isoformat(), today_ist.isoformat()))
 
 
 def load_trade_log() -> list[dict[str, str]]:
@@ -387,7 +395,7 @@ def load_trade_log() -> list[dict[str, str]]:
 
 def write_trade_log(rows: list[dict[str, str]]) -> None:
     with TRADE_LOG_PATH.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=TRADE_LOG_COLUMNS)
+        writer = csv.DictWriter(f, fieldnames=list(TRADE_LOG_COLUMNS))
         writer.writeheader()
         for r in rows:
             writer.writerow({col: r.get(col, "") for col in TRADE_LOG_COLUMNS})
@@ -435,181 +443,146 @@ def close_trade_log(
     pnl_pct = ((exit_price - entry_price) / entry_price * 100.0) if entry_price else 0.0
 
     rows = load_trade_log()
-    updated = False
     for r in reversed(rows):
         matches_id = bool(trade_id) and r.get("trade_id") == trade_id
         matches_open_sym = (not trade_id) and r.get("symbol") == symbol and r.get("status") == "OPEN"
         if matches_id or matches_open_sym:
-            r["exit_date"] = exit_date
-            r["exit_price"] = f"{exit_price:.2f}"
-            r["status"] = "CLOSED"
-            r["pnl"] = f"{pnl:.2f}"
-            r["pnl_pct"] = f"{pnl_pct:.2f}"
-            r["exit_reason"] = exit_reason
-            updated = True
-            break
+            r.update(
+                {
+                    "exit_date": exit_date,
+                    "exit_price": f"{exit_price:.2f}",
+                    "status": "CLOSED",
+                    "pnl": f"{pnl:.2f}",
+                    "pnl_pct": f"{pnl_pct:.2f}",
+                    "exit_reason": exit_reason,
+                }
+            )
+            write_trade_log(rows)
+            return
 
-    if not updated:
-        rows.append(
-            {
-                "trade_id": trade_id or f"trd-{symbol}-{exit_date}",
-                "symbol": symbol,
-                "security_id": "",
-                "qty": str(qty),
-                "entry_date": entry_date,
-                "entry_price": f"{entry_price:.2f}" if entry_price else "",
-                "exit_date": exit_date,
-                "exit_price": f"{exit_price:.2f}",
-                "status": "CLOSED",
-                "pnl": f"{pnl:.2f}" if entry_price else "",
-                "pnl_pct": f"{pnl_pct:.2f}" if entry_price else "",
-                "exit_reason": exit_reason,
-            }
-        )
-
+    rows.append(
+        {
+            "trade_id": trade_id or f"trd-{symbol}-{exit_date}",
+            "symbol": symbol,
+            "security_id": "",
+            "qty": str(qty),
+            "entry_date": entry_date,
+            "entry_price": f"{entry_price:.2f}" if entry_price else "",
+            "exit_date": exit_date,
+            "exit_price": f"{exit_price:.2f}",
+            "status": "CLOSED",
+            "pnl": f"{pnl:.2f}" if entry_price else "",
+            "pnl_pct": f"{pnl_pct:.2f}" if entry_price else "",
+            "exit_reason": exit_reason,
+        }
+    )
     write_trade_log(rows)
 
 
-def load_state() -> dict:
+def load_state() -> dict[str, Any]:
     if not STATE_PATH.exists():
         return {"active_trade": None}
-    return json.loads(STATE_PATH.read_text(encoding="utf-8-sig"))
+    data = json.loads(STATE_PATH.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        return {"active_trade": None}
+    data.setdefault("active_trade", None)
+    return data
 
 
-def save_state(state: dict) -> None:
+def save_state(state: dict[str, Any]) -> None:
     STATE_PATH.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
 
-def main() -> None:
-    cfg = load_config()
-    if not passes_schedule_gate(cfg):
-        return
+def handle_active_trade(
+    client: DhanClient,
+    cfg: StrategyConfig,
+    state: dict[str, Any],
+    trade: dict[str, Any],
+    df: pd.DataFrame,
+    close_series_map: dict[str, pd.Series],
+    sec_map: dict[str, str],
+) -> None:
+    sym = trade["symbol"]
+    sec_id = str(trade.get("security_id") or sec_map.get(sym, "")).strip()
+    entry_date_str = trade.get("entry_date", "")
+    entry_price = float(trade.get("entry_price", 0.0) or 0.0)
+    qty = int(trade.get("qty", 0))
+    prev_days_held = int(trade.get("days_held", 0))
+    close_series = close_series_map.get(sym)
 
-    dry_run = resolve_dry_run(cfg)
-    client_id = os.getenv("DHAN_CLIENT_ID", "").strip()
-    if not dry_run and not os.getenv("PROXY_URL", "").strip():
-        raise RuntimeError("PROXY_URL is required for live Dhan orders (DRY_RUN=false).")
+    days_held = elapsed_trading_days(entry_date_str, close_series, prev_days_held)
+    trade["days_held"] = days_held
 
-    capital = float(cfg["CAPITAL"])
-    max_hold_days = int(cfg["MAX_HOLD_DAYS"])
-    test_qty = int(cfg["TEST_QTY"])
-    ema_period = int(cfg["EMA_PERIOD"])
-    sma_exit_period = int(cfg["SMA_EXIT_PERIOD"])
-    rsi_period = int(cfg["RSI_PERIOD"])
-    rsi_buy_threshold = float(cfg["RSI_BUY_THRESHOLD"])
-    yf_period = cfg["YF_PERIOD"]
-    yf_interval = cfg["YF_INTERVAL"]
-    drop_today_bar = parse_bool(cfg.get("DROP_INCOMPLETE_TODAY_BAR"), default=True)
+    row = df[df["symbol"] == sym] if not df.empty else pd.DataFrame()
+    sma_exit = False
+    exit_price = entry_price
+    if not row.empty:
+        exit_price = float(row.iloc[0]["close"])
+        sma_exit = exit_price > float(row.iloc[0]["sma"])
+    elif close_series is not None and not close_series.empty:
+        exit_price = float(close_series.iloc[-1])
+
+    hold_exit = days_held >= cfg.max_hold_days
+    exit_hit = hold_exit or sma_exit
+    exit_reason = (
+        "BOTH" if (hold_exit and sma_exit)
+        else "SMA_EXIT" if sma_exit
+        else "MAX_HOLD_DAYS" if hold_exit
+        else ""
+    )
 
     print(
-        f"[CONFIG] source={CONFIG_PATH} (exists={CONFIG_PATH.exists()}) "
-        f"DRY_RUN={dry_run}, RUN_TIME_IST={cfg['RUN_TIME_IST']}±{cfg['RUN_WINDOW_MINUTES']}m, "
-        f"DROP_TODAY_BAR={drop_today_bar}, CAPITAL={capital}, MAX_HOLD_DAYS={max_hold_days}, "
-        f"TEST_QTY={test_qty}, EMA={ema_period}, SMA_EXIT={sma_exit_period}, "
-        f"RSI({rsi_period})<{rsi_buy_threshold}"
+        f"[EXIT_CHECK] {sym} entry_date={entry_date_str} "
+        f"days_held={days_held} max_hold_days={cfg.max_hold_days} exit_hit={exit_hit}"
     )
+    if exit_hit:
+        client.place_cnc_order(sec_id, "SELL", qty, cfg.dry_run)
+        if not cfg.dry_run:
+            close_trade_log(
+                trade_id=trade.get("trade_id"),
+                symbol=sym,
+                qty=qty,
+                entry_date=entry_date_str,
+                entry_price=entry_price,
+                exit_date=datetime.now(IST).strftime("%Y-%m-%d"),
+                exit_price=exit_price,
+                exit_reason=exit_reason,
+            )
+            state["active_trade"] = None
+    save_state(state)
 
-    verify_egress_ip()
-    verify_dhan_auth()
 
-    symbols = load_symbols()
-    sec_map = load_security_map()
-    print(f"[SCAN] Loaded {len(symbols)} symbols, mapped {len(sec_map)} NSE equity IDs.")
-
-    df, close_series_map = fetch_indicators(
-        symbols=symbols,
-        ema_period=ema_period,
-        sma_exit_period=sma_exit_period,
-        rsi_period=rsi_period,
-        yf_period=yf_period,
-        yf_interval=yf_interval,
-        drop_incomplete_today_bar=drop_today_bar,
-    )
-    state = load_state()
-    trade = state.get("active_trade")
-
-    if trade:
-        sym = trade["symbol"]
-        entry_date_str = trade.get("entry_date", "")
-        entry_price = float(trade.get("entry_price", 0.0) or 0.0)
-        qty = int(trade.get("qty", 0))
-        prev_days_held = int(trade.get("days_held", 0))
-        close_series = close_series_map.get(sym)
-
-        days_held = elapsed_trading_days(
-            entry_date_str=entry_date_str,
-            close_series=close_series,
-            fallback_days_held=prev_days_held,
-        )
-        trade["days_held"] = days_held
-
-        row = df[df["symbol"] == sym] if not df.empty else pd.DataFrame()
-        sma_exit = False
-        exit_price = entry_price
-        if not row.empty:
-            exit_price = float(row.iloc[0]["close"])
-            sma_exit = exit_price > float(row.iloc[0]["sma"])
-        elif close_series is not None and not close_series.empty:
-            exit_price = float(close_series.iloc[-1])
-
-        hold_exit = days_held >= max_hold_days
-        exit_hit = hold_exit or sma_exit
-
-        if hold_exit and sma_exit:
-            exit_reason = "BOTH"
-        elif sma_exit:
-            exit_reason = "SMA_EXIT"
-        elif hold_exit:
-            exit_reason = "MAX_HOLD_DAYS"
-        else:
-            exit_reason = ""
-
-        print(
-            f"[EXIT_CHECK] {sym} entry_date={entry_date_str} "
-            f"days_held={days_held} max_hold_days={max_hold_days} exit_hit={exit_hit}"
-        )
-        if exit_hit:
-            place_cnc_order(client_id, trade["security_id"], "SELL", qty, dry_run)
-            if not dry_run:
-                exit_date_ist = datetime.now(IST).strftime("%Y-%m-%d")
-                close_trade_log(
-                    trade_id=trade.get("trade_id"),
-                    symbol=sym,
-                    qty=qty,
-                    entry_date=entry_date_str,
-                    entry_price=entry_price,
-                    exit_date=exit_date_ist,
-                    exit_price=exit_price,
-                    exit_reason=exit_reason,
-                )
-                state["active_trade"] = None
-        save_state(state)
-        return
-
+def handle_entries(
+    client: DhanClient,
+    cfg: StrategyConfig,
+    state: dict[str, Any],
+    df: pd.DataFrame,
+    sec_map: dict[str, str],
+) -> None:
     if df.empty:
         print("[SCAN] No indicator rows available.")
         return
 
-    candidates = df[
-        (df["close"] > df["ema"]) & (df["rsi"] < rsi_buy_threshold)
-    ].sort_values("rsi")
+    candidates = df[(df["close"] > df["ema"]) & (df["rsi"] < cfg.rsi_buy_threshold)].sort_values("rsi")
     print(f"[SCAN] Candidates found: {len(candidates)}")
+
     for _, row in candidates.iterrows():
         sym = row["symbol"]
         sec_id = sec_map.get(sym)
         if not sec_id:
             continue
-        qty = test_qty if test_qty > 0 else max(1, int(capital // row["close"]))
+
+        qty = cfg.test_qty if cfg.test_qty > 0 else max(1, int(cfg.capital // row["close"]))
         entry_price = float(row["close"])
         entry_date_ist = datetime.now(IST).strftime("%Y-%m-%d")
         trade_id = f"trd-{sym}-{int(datetime.now(timezone.utc).timestamp())}"
 
         print(
             f"[SIGNAL] BUY {sym} (sec_id={sec_id}) close={entry_price:.2f} "
-            f"ema{ema_period}={row['ema']:.2f} rsi{rsi_period}={row['rsi']:.2f} qty={qty}"
+            f"ema{cfg.ema_period}={row['ema']:.2f} rsi{cfg.rsi_period}={row['rsi']:.2f} qty={qty}"
         )
-        place_cnc_order(client_id, sec_id, "BUY", qty, dry_run)
-        if not dry_run:
+        client.place_cnc_order(sec_id, "BUY", qty, cfg.dry_run)
+        if not cfg.dry_run:
             state["active_trade"] = {
                 "trade_id": trade_id,
                 "symbol": sym,
@@ -620,15 +593,49 @@ def main() -> None:
                 "days_held": 0,
             }
             save_state(state)
-            append_open_trade_log(
-                trade_id=trade_id,
-                symbol=sym,
-                security_id=sec_id,
-                qty=qty,
-                entry_date=entry_date_ist,
-                entry_price=entry_price,
-            )
+            append_open_trade_log(trade_id, sym, sec_id, qty, entry_date_ist, entry_price)
         break
+
+
+def main() -> None:
+    cfg = load_config()
+    if not passes_schedule_gate(cfg):
+        return
+
+    proxy_url = os.getenv("PROXY_URL", "").strip()
+    if not cfg.dry_run and not proxy_url:
+        raise RuntimeError("PROXY_URL is required for live Dhan orders (DRY_RUN=false).")
+
+    client = DhanClient(
+        client_id=os.getenv("DHAN_CLIENT_ID", ""),
+        access_token=os.getenv("DHAN_ACCESS_TOKEN", ""),
+        proxy_url=proxy_url,
+    )
+
+    print(
+        f"[CONFIG] source={CONFIG_PATH} (exists={CONFIG_PATH.exists()}) "
+        f"DRY_RUN={cfg.dry_run}, RUN_TIME_IST={cfg.run_time_ist}+/-{cfg.run_window_minutes:.0f}m, "
+        f"DROP_TODAY_BAR={cfg.drop_incomplete_today_bar}, CAPITAL={cfg.capital}, "
+        f"MAX_HOLD_DAYS={cfg.max_hold_days}, TEST_QTY={cfg.test_qty}, "
+        f"EMA={cfg.ema_period}, SMA_EXIT={cfg.sma_exit_period}, "
+        f"RSI({cfg.rsi_period})<{cfg.rsi_buy_threshold}"
+    )
+
+    client.verify_egress_ip()
+    client.verify_auth()
+
+    symbols = load_symbols()
+    sec_map = load_security_map()
+    print(f"[SCAN] Loaded {len(symbols)} symbols, mapped {len(sec_map)} NSE equity IDs.")
+
+    df, close_series_map = fetch_indicators(symbols, cfg)
+    state = load_state()
+    trade = state.get("active_trade")
+
+    if trade:
+        handle_active_trade(client, cfg, state, trade, df, close_series_map, sec_map)
+    else:
+        handle_entries(client, cfg, state, df, sec_map)
 
 
 if __name__ == "__main__":
