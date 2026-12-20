@@ -2,13 +2,13 @@ name: Nifty 250 RSI2 Dhan Bot
 
 on:
   schedule:
-    - cron: "50 9 * * 1-5"   # 15:20 IST Mon-Fri
+    - cron: "45 3 * * 1-5"   # 09:15 IST Mon-Fri (morning only)
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Dry run without placing orders (true/false)"
+        description: "Optional override (true/false; leave blank to use bot_config.txt)"
         required: false
-        default: "true"
+        default: ""
 
 permissions:
   contents: write
@@ -28,14 +28,12 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          
 
       - name: Install dependencies
         run: pip install -r requirements.txt
 
       - name: Download Dhan scrip master
         run: |
-          mkdir -p data
           mkdir -p data
           curl -fsSL -A "Mozilla/5.0" "https://images.dhan.co/api-data/api-scrip-master.csv" -o data/dhan_scrip_master.csv \
             || curl -fsSL -A "Mozilla/5.0" "https://images.dhan.co/api-data/scrip-master.csv" -o data/dhan_scrip_master.csv
@@ -45,20 +43,27 @@ jobs:
           DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
           DHAN_ACCESS_TOKEN: ${{ secrets.DHAN_ACCESS_TOKEN }}
           PROXY_URL: ${{ secrets.PROXY_URL }}
-          DRY_RUN: ${{ inputs.dry_run || 'true' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ "$DRY_RUN" = "false" ] && [ -z "$PROXY_URL" ]; then
+          DRY_RUN_LC="$(printf '%s' "${DRY_RUN:-}" | tr '[:upper:]' '[:lower:]')"
+          if [ "$DRY_RUN_LC" != "true" ] && [ "$DRY_RUN_LC" != "false" ]; then
+            CFG_DRY_RUN="$(awk -F= '/^[[:space:]]*DRY_RUN[[:space:]]*=/{gsub(/[[:space:]"'\'']/, "", $2); print tolower($2)}' bot_config.txt 2>/dev/null | tail -n1)"
+            DRY_RUN_LC="${CFG_DRY_RUN:-false}"
+          fi
+          if [ "$DRY_RUN_LC" = "false" ] && [ -z "${PROXY_URL:-}" ]; then
             echo "ERROR: PROXY_URL is required for live Dhan orders."
             exit 1
           fi
           python dhan_bot.py
 
-      - name: Commit state changes
+      - name: Commit state and trade log
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add active_trade_state.json
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add active_trade_state.json trade_log.csv
           if ! git diff --staged --quiet; then
-            git commit -m "Update active_trade_state.json [skip ci]"
+            git commit -m "chore: update state and trade log [skip ci]"
+            git pull --rebase --autostash origin main
             git push
           fi
