@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+import pyotp
 import requests
 import yfinance as yf
 
@@ -21,6 +22,11 @@ CONFIG_PATH = Path("bot_config.txt")
 STATE_PATH = Path("active_trade_state.json")
 TRADE_LOG_PATH = Path("trade_log.csv")
 SCRIP_PATH = Path("dhan_scrip_master.csv")
+
+SCRIP_FILE_CANDIDATES = (
+    Path("dhan_scrip_master.csv"),
+    Path("data/dhan_scrip_master.csv"),
+)
 
 SYMBOL_FILE_CANDIDATES = (
     Path("ind_niftylargemidcap250list.csv"),
@@ -180,6 +186,46 @@ def passes_schedule_gate(cfg: StrategyConfig) -> bool:
     return True
 
 
+def resolve_dhan_access_token(client_id: str, proxy_url: str) -> str:
+    """Mint a fresh Dhan access token via PIN + TOTP when configured; fall back to env token."""
+    pin = os.getenv("DHAN_PIN", "").strip()
+    totp_secret = os.getenv("DHAN_TOTP_SECRET", "").strip().replace(" ", "")
+
+    if client_id and pin and totp_secret:
+        proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+        try:
+            totp_code = pyotp.TOTP(totp_secret).now()
+            resp = requests.post(
+                "https://auth.dhan.co/app/generateAccessToken",
+                params={
+                    "dhanClientId": client_id,
+                    "pin": pin,
+                    "totp": totp_code,
+                },
+                proxies=proxies,
+                timeout=20,
+            )
+            if resp.ok:
+                data = resp.json()
+                token = (
+                    data.get("accessToken")
+                    or (data.get("data", {}) if isinstance(data.get("data"), dict) else {}).get("accessToken")
+                    or ""
+                )
+                if token:
+                    print("[AUTH] Generated fresh Dhan access token via PIN + TOTP.")
+                    return str(token).strip()
+            print(f"[AUTH] TOTP login failed: status={resp.status_code} body={resp.text[:200]}")
+        except Exception as exc:
+            print(f"[AUTH] TOTP login error: {exc}; checking fallback token.")
+
+    fallback = os.getenv("DHAN_ACCESS_TOKEN", "").strip()
+    if fallback:
+        print("[AUTH] Using fallback DHAN_ACCESS_TOKEN from env/secret.")
+        return fallback
+    return ""
+
+
 class DhanClient:
     def __init__(self, client_id: str, access_token: str, proxy_url: str) -> None:
         self.client_id = client_id.strip()
@@ -206,7 +252,7 @@ class DhanClient:
 
     def verify_auth(self) -> None:
         if not self.access_token:
-            print("[AUTH] DHAN_ACCESS_TOKEN not set; skipping read-only check.")
+            print("[AUTH] No Dhan access token available; skipping read-only check.")
             return
         try:
             resp = requests.get(
@@ -286,10 +332,11 @@ def load_symbols() -> list[str]:
 
 def load_security_map() -> dict[str, str]:
     mapping: dict[str, str] = {}
-    if not SCRIP_PATH.exists():
-        print(f"[SCRIP] Missing {SCRIP_PATH}.")
+    scrip_path = next((p for p in SCRIP_FILE_CANDIDATES if p.exists()), None)
+    if scrip_path is None:
+        print(f"[SCRIP] Missing {SCRIP_PATH} (also checked data/dhan_scrip_master.csv).")
         return mapping
-    with SCRIP_PATH.open("r", encoding="utf-8-sig", newline="") as f:
+    with scrip_path.open("r", encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
             exch = (row.get("EXCH_ID") or row.get("SEM_EXM_EXCH_ID") or "").strip()
             seg = (row.get("SEGMENT") or row.get("SEM_SEGMENT") or "").strip()
@@ -670,9 +717,12 @@ def main() -> None:
     if not cfg.dry_run and not proxy_url:
         raise RuntimeError("PROXY_URL is required for live Dhan orders (DRY_RUN=false).")
 
+    client_id = os.getenv("DHAN_CLIENT_ID", "").strip()
+    access_token = resolve_dhan_access_token(client_id, proxy_url)
+
     client = DhanClient(
-        client_id=os.getenv("DHAN_CLIENT_ID", ""),
-        access_token=os.getenv("DHAN_ACCESS_TOKEN", ""),
+        client_id=client_id,
+        access_token=access_token,
         proxy_url=proxy_url,
     )
 
