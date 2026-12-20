@@ -20,7 +20,7 @@ IST = ZoneInfo("Asia/Kolkata")
 CONFIG_PATH = Path("bot_config.txt")
 STATE_PATH = Path("active_trade_state.json")
 TRADE_LOG_PATH = Path("trade_log.csv")
-SCRIP_PATH = Path("data/dhan_scrip_master.csv")
+SCRIP_PATH = Path("dhan_scrip_master.csv")
 
 SYMBOL_FILE_CANDIDATES = (
     Path("ind_niftylargemidcap250list.csv"),
