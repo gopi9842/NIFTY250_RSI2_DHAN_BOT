@@ -39,6 +39,11 @@ SYMBOL_FILE_CANDIDATES = [
 ]
 
 DEFAULT_CONFIG = {
+    "DRY_RUN": "false",
+    "RUN_TIME_IST": "09:15",
+    "RUN_WINDOW_MINUTES": "60",
+    "ONLY_WEEKDAYS": "true",
+    "DROP_INCOMPLETE_TODAY_BAR": "true",
     "CAPITAL": "25000",
     "MAX_HOLD_DAYS": "5",
     "TEST_QTY": "0",
@@ -49,6 +54,56 @@ DEFAULT_CONFIG = {
     "YF_PERIOD": "1y",
     "YF_INTERVAL": "1d",
 }
+
+
+def parse_bool(value: str | None, default: bool = False) -> bool:
+    s = (value or "").strip().lower()
+    if s in {"1", "true", "yes", "y", "on"}:
+        return True
+    if s in {"0", "false", "no", "n", "off"}:
+        return False
+    return default
+
+
+def resolve_dry_run(cfg: dict[str, str]) -> bool:
+    env_val = os.getenv("DRY_RUN", "").strip().lower()
+    if env_val in {"true", "false"}:
+        return env_val == "true"
+    return parse_bool(cfg.get("DRY_RUN"), default=False)
+
+
+def passes_schedule_gate(cfg: dict[str, str]) -> bool:
+    event_name = os.getenv("GITHUB_EVENT_NAME", "manual").strip().lower()
+    if event_name != "schedule":
+        return True
+
+    now_ist = datetime.now(IST)
+    if parse_bool(cfg.get("ONLY_WEEKDAYS"), default=True) and now_ist.weekday() >= 5:
+        print(f"[GATE] Weekend ({now_ist.strftime('%A')}); skipping scheduled run.")
+        return False
+
+    run_time_str = cfg.get("RUN_TIME_IST", "09:15").strip()
+    window_mins = float(cfg.get("RUN_WINDOW_MINUTES", "60"))
+    try:
+        hh, mm = map(int, run_time_str.split(":", 1))
+        target = now_ist.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    except ValueError:
+        print(f"[GATE] Invalid RUN_TIME_IST='{run_time_str}'; allowing run.")
+        return True
+
+    diff_mins = abs((now_ist - target).total_seconds()) / 60.0
+    if diff_mins > window_mins:
+        print(
+            f"[GATE] Current IST={now_ist.strftime('%H:%M')} outside "
+            f"{run_time_str} +/-{window_mins:.0f}m window; skipping."
+        )
+        return False
+
+    print(
+        f"[GATE] Passed schedule check: IST={now_ist.strftime('%H:%M')} "
+        f"within {run_time_str} +/-{window_mins:.0f}m."
+    )
+    return True
 
 
 def load_config(path: Path = CONFIG_PATH) -> dict[str, str]:
@@ -64,6 +119,8 @@ def load_config(path: Path = CONFIG_PATH) -> dict[str, str]:
             if key:
                 cfg[key] = value
     for key in list(cfg.keys()):
+        if key == "DRY_RUN":
+            continue
         env_val = os.getenv(key, "").strip()
         if env_val != "":
             cfg[key] = env_val
@@ -190,6 +247,7 @@ def fetch_indicators(
     rsi_period: int,
     yf_period: str,
     yf_interval: str,
+    drop_incomplete_today_bar: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, pd.Series]]:
     if not symbols:
         return pd.DataFrame(), {}
@@ -203,6 +261,7 @@ def fetch_indicators(
         threads=True,
         progress=False,
     )
+    today_ist = datetime.now(IST).date()
     min_bars = max(ema_period + 5, sma_exit_period + 2, rsi_period + 3)
     rows = []
     close_series_map: dict[str, pd.Series] = {}
@@ -216,6 +275,17 @@ def fetch_indicators(
         if df is None or df.empty or "Close" not in df:
             continue
         close = df["Close"].dropna()
+        if close.empty:
+            continue
+        if drop_incomplete_today_bar:
+            last_dt = pd.to_datetime(close.index[-1])
+            last_date = (
+                last_dt.tz_convert(IST).date()
+                if getattr(last_dt, "tzinfo", None)
+                else last_dt.date()
+            )
+            if last_date == today_ist:
+                close = close.iloc[:-1]
         if close.empty:
             continue
         close_series_map[sym] = close
@@ -402,8 +472,13 @@ def save_state(state: dict) -> None:
 
 def main() -> None:
     cfg = load_config()
-    dry_run = os.getenv("DRY_RUN", "true").lower() != "false"
+    if not passes_schedule_gate(cfg):
+        return
+
+    dry_run = resolve_dry_run(cfg)
     client_id = os.getenv("DHAN_CLIENT_ID", "").strip()
+    if not dry_run and not os.getenv("PROXY_URL", "").strip():
+        raise RuntimeError("PROXY_URL is required for live Dhan orders (DRY_RUN=false).")
 
     capital = float(cfg["CAPITAL"])
     max_hold_days = int(cfg["MAX_HOLD_DAYS"])
@@ -414,10 +489,12 @@ def main() -> None:
     rsi_buy_threshold = float(cfg["RSI_BUY_THRESHOLD"])
     yf_period = cfg["YF_PERIOD"]
     yf_interval = cfg["YF_INTERVAL"]
+    drop_today_bar = parse_bool(cfg.get("DROP_INCOMPLETE_TODAY_BAR"), default=True)
 
     print(
         f"[CONFIG] source={CONFIG_PATH} (exists={CONFIG_PATH.exists()}) "
-        f"DRY_RUN={dry_run}, CAPITAL={capital}, MAX_HOLD_DAYS={max_hold_days}, "
+        f"DRY_RUN={dry_run}, RUN_TIME_IST={cfg['RUN_TIME_IST']}±{cfg['RUN_WINDOW_MINUTES']}m, "
+        f"DROP_TODAY_BAR={drop_today_bar}, CAPITAL={capital}, MAX_HOLD_DAYS={max_hold_days}, "
         f"TEST_QTY={test_qty}, EMA={ema_period}, SMA_EXIT={sma_exit_period}, "
         f"RSI({rsi_period})<{rsi_buy_threshold}"
     )
@@ -436,6 +513,7 @@ def main() -> None:
         rsi_period=rsi_period,
         yf_period=yf_period,
         yf_interval=yf_interval,
+        drop_incomplete_today_bar=drop_today_bar,
     )
     state = load_state()
     trade = state.get("active_trade")
