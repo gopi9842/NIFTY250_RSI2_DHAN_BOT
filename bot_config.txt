@@ -1,13 +1,13 @@
 # --- Execution Control ---
 DRY_RUN=false
 RUN_TIME_IST=09:15
-RUN_WINDOW_MINUTES=60
+RUN_WINDOW_MINUTES=360
 ONLY_WEEKDAYS=true
 DROP_INCOMPLETE_TODAY_BAR=true
 
 # --- Capital & Sizing ---
 CAPITAL=50000
-TEST_QTY=1
+TEST_QTY=0
 
 # --- Strategy Parameters ---
 MAX_HOLD_DAYS=5
