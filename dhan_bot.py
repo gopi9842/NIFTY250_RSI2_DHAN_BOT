@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -50,6 +51,8 @@ TRADE_LOG_COLUMNS = (
     "exit_reason",
 )
 
+TERMINAL_FAILED_STATUSES = {"REJECTED", "CANCELLED", "EXPIRED", "DELETED"}
+
 
 @dataclass(frozen=True)
 class StrategyConfig:
@@ -71,6 +74,8 @@ class StrategyConfig:
     index_filter_enabled: bool
     index_symbol: str
     index_ema_period: int
+    order_fill_timeout_s: float
+    order_fill_poll_s: float
 
 
 def parse_bool(value: str | None, default: bool = False) -> bool:
@@ -120,6 +125,8 @@ def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
         "INDEX_FILTER_ENABLED",
         "INDEX_SYMBOL",
         "INDEX_EMA_PERIOD",
+        "ORDER_FILL_TIMEOUT_S",
+        "ORDER_FILL_POLL_S",
     ):
         env_val = os.getenv(key, "").strip()
         if env_val:
@@ -147,6 +154,8 @@ def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
         index_filter_enabled=parse_bool(raw.get("INDEX_FILTER_ENABLED"), default=True),
         index_symbol=raw.get("INDEX_SYMBOL", "^NSEI").strip() or "^NSEI",
         index_ema_period=int(raw.get("INDEX_EMA_PERIOD", "100")),
+        order_fill_timeout_s=float(raw.get("ORDER_FILL_TIMEOUT_S", "120")),
+        order_fill_poll_s=float(raw.get("ORDER_FILL_POLL_S", "2.0")),
     )
 
 
@@ -226,6 +235,38 @@ def resolve_dhan_access_token(client_id: str, proxy_url: str) -> str:
     return ""
 
 
+def _extract_order_id(order_resp: dict[str, Any]) -> str:
+    if not isinstance(order_resp, dict):
+        return ""
+    for key in ("orderId", "order_id", "id"):
+        val = order_resp.get(key)
+        if val:
+            return str(val).strip()
+    data = order_resp.get("data")
+    if isinstance(data, dict):
+        for key in ("orderId", "order_id", "id"):
+            val = data.get(key)
+            if val:
+                return str(val).strip()
+    return ""
+
+
+def _extract_fill_price(order_status: dict[str, Any], fallback: float) -> float:
+    if not isinstance(order_status, dict):
+        return fallback
+    payload = order_status.get("data") if isinstance(order_status.get("data"), dict) else order_status
+    for key in ("averageTradedPrice", "avgPrice", "tradedPrice", "price"):
+        val = payload.get(key)
+        if val is not None:
+            try:
+                parsed = float(val)
+                if parsed > 0:
+                    return parsed
+            except (TypeError, ValueError):
+                continue
+    return fallback
+
+
 class DhanClient:
     def __init__(self, client_id: str, access_token: str, proxy_url: str) -> None:
         self.client_id = client_id.strip()
@@ -267,7 +308,64 @@ class DhanClient:
         except Exception as exc:
             print(f"[AUTH] Read-only check error: {exc}")
 
-    def place_cnc_order(self, security_id: str, side: str, qty: int, dry_run: bool) -> dict[str, Any]:
+    def get_order_status(self, order_id: str) -> dict[str, Any]:
+        resp = requests.get(
+            f"{DHAN_BASE}/orders/{order_id}",
+            headers=self.headers(),
+            proxies=self.proxies,
+            timeout=20,
+        )
+        if not resp.ok:
+            print(f"[ORDER_POLL_ERROR] order_id={order_id} status={resp.status_code} body={resp.text[:300]}")
+            resp.raise_for_status()
+        data = resp.json()
+        return data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
+
+    def wait_for_fill(
+        self,
+        order_id: str,
+        expected_qty: int,
+        timeout_s: float = 120.0,
+        poll_s: float = 2.0,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + max(1.0, timeout_s)
+        last_status: dict[str, Any] = {}
+        last_log_status = ""
+
+        while True:
+            last_status = self.get_order_status(order_id)
+            status = str(last_status.get("orderStatus", "")).strip().upper()
+            filled_qty = int(last_status.get("filledQty") or last_status.get("tradedQty") or 0)
+
+            if status != last_log_status:
+                print(f"[ORDER_STATUS] order_id={order_id} status={status} filled_qty={filled_qty}/{expected_qty}")
+                last_log_status = status
+
+            if status == "TRADED" or (expected_qty > 0 and filled_qty >= expected_qty):
+                return last_status
+
+            if status in TERMINAL_FAILED_STATUSES:
+                reason = last_status.get("omsErrorDescription") or last_status.get("reason") or last_status
+                raise RuntimeError(f"Order {order_id} failed with status={status}: {reason}")
+
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Order {order_id} not filled within {timeout_s:.0f}s "
+                    f"(last_status={status}, filled_qty={filled_qty}/{expected_qty})."
+                )
+
+            time.sleep(max(0.5, poll_s))
+
+    def place_cnc_order(
+        self,
+        security_id: str,
+        side: str,
+        qty: int,
+        dry_run: bool,
+        wait_until_filled: bool = True,
+        timeout_s: float = 120.0,
+        poll_s: float = 2.0,
+    ) -> dict[str, Any]:
         sec_id = str(security_id or "").strip()
         if not sec_id:
             raise ValueError(f"Missing security_id for {side} order (qty={qty}).")
@@ -275,7 +373,7 @@ class DhanClient:
         corr_id = f"swing-{sec_id}-{int(datetime.now(timezone.utc).timestamp())}"[:30]
         if dry_run:
             print(f"[DRY_RUN] {side} {qty} sec_id={sec_id} (corr_id={corr_id})")
-            return {"dry_run": True}
+            return {"dry_run": True, "orderStatus": "TRADED"}
 
         payload = {
             "dhanClientId": self.client_id,
@@ -301,6 +399,20 @@ class DhanClient:
             resp.raise_for_status()
         result = resp.json()
         print(f"[LIVE_ORDER] {side} {qty} sec_id={sec_id} -> {result}")
+
+        order_id = _extract_order_id(result)
+        if not order_id:
+            raise RuntimeError(f"Dhan order response missing orderId: {result}")
+
+        if wait_until_filled:
+            fill_info = self.wait_for_fill(
+                order_id=order_id,
+                expected_qty=int(qty),
+                timeout_s=timeout_s,
+                poll_s=poll_s,
+            )
+            result["orderId"] = order_id
+            result["fill_info"] = fill_info
         return result
 
 
@@ -639,7 +751,16 @@ def handle_active_trade(
         f"days_held={days_held} max_hold_days={cfg.max_hold_days} exit_hit={exit_hit}"
     )
     if exit_hit:
-        client.place_cnc_order(sec_id, "SELL", qty, cfg.dry_run)
+        order_resp = client.place_cnc_order(
+            sec_id,
+            "SELL",
+            qty,
+            cfg.dry_run,
+            wait_until_filled=not cfg.dry_run,
+            timeout_s=cfg.order_fill_timeout_s,
+            poll_s=cfg.order_fill_poll_s,
+        )
+        actual_exit_price = _extract_fill_price(order_resp.get("fill_info", {}), exit_price)
         if not cfg.dry_run:
             close_trade_log(
                 trade_id=trade.get("trade_id"),
@@ -648,7 +769,7 @@ def handle_active_trade(
                 entry_date=entry_date_str,
                 entry_price=entry_price,
                 exit_date=datetime.now(IST).strftime("%Y-%m-%d"),
-                exit_price=exit_price,
+                exit_price=actual_exit_price,
                 exit_reason=exit_reason,
             )
             state["active_trade"] = None
@@ -688,27 +809,36 @@ def handle_entries(
             continue
 
         qty = cfg.test_qty if cfg.test_qty > 0 else max(1, int(cfg.capital // row["close"]))
-        entry_price = float(row["close"])
+        signal_price = float(row["close"])
         entry_date_ist = datetime.now(IST).strftime("%Y-%m-%d")
         trade_id = f"trd-{sym}-{int(datetime.now(timezone.utc).timestamp())}"
 
         print(
-            f"[SIGNAL] BUY {sym} (sec_id={sec_id}) close={entry_price:.2f} "
+            f"[SIGNAL] BUY {sym} (sec_id={sec_id}) close={signal_price:.2f} "
             f"ema{cfg.ema_period}={row['ema']:.2f} rsi{cfg.rsi_period}={row['rsi']:.2f} qty={qty}"
         )
-        client.place_cnc_order(sec_id, "BUY", qty, cfg.dry_run)
+        order_resp = client.place_cnc_order(
+            sec_id,
+            "BUY",
+            qty,
+            cfg.dry_run,
+            wait_until_filled=not cfg.dry_run,
+            timeout_s=cfg.order_fill_timeout_s,
+            poll_s=cfg.order_fill_poll_s,
+        )
+        actual_entry_price = _extract_fill_price(order_resp.get("fill_info", {}), signal_price)
         if not cfg.dry_run:
             state["active_trade"] = {
                 "trade_id": trade_id,
                 "symbol": sym,
                 "security_id": sec_id,
                 "qty": qty,
-                "entry_price": entry_price,
+                "entry_price": actual_entry_price,
                 "entry_date": entry_date_ist,
                 "days_held": 0,
             }
             save_state(state)
-            append_open_trade_log(trade_id, sym, sec_id, qty, entry_date_ist, entry_price)
+            append_open_trade_log(trade_id, sym, sec_id, qty, entry_date_ist, actual_entry_price)
         break
 
 
@@ -737,7 +867,8 @@ def main() -> None:
         f"MAX_HOLD_DAYS={cfg.max_hold_days}, TEST_QTY={cfg.test_qty}, "
         f"EMA={cfg.ema_period}, SMA_EXIT={cfg.sma_exit_period}, "
         f"RSI({cfg.rsi_period})<{cfg.rsi_buy_threshold}, "
-        f"INDEX_FILTER={cfg.index_filter_enabled}({cfg.index_symbol}>EMA{cfg.index_ema_period})"
+        f"INDEX_FILTER={cfg.index_filter_enabled}({cfg.index_symbol}>EMA{cfg.index_ema_period}), "
+        f"FILL_TIMEOUT={cfg.order_fill_timeout_s:.0f}s"
     )
 
     client.verify_egress_ip()
@@ -754,7 +885,7 @@ def main() -> None:
     if trade:
         sold = handle_active_trade(client, cfg, state, trade, df, close_series_map, sec_map)
         if sold:
-            print("[RE-ENTRY] Sell completed; scanning for a new entry in the same run.")
+            print("[RE-ENTRY] Sell filled; scanning for a new entry in the same run.")
 
     if not state.get("active_trade"):
         index_filter_ok, _ = fetch_index_regime(cfg)
