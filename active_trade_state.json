@@ -1,1 +1,11 @@
-﻿{"active_trade": null}
+{
+  "active_trade": {
+    "trade_id": "trd-ADANIPORTS-1797827996",
+    "symbol": "ADANIPORTS",
+    "security_id": "15083",
+    "qty": 1,
+    "entry_price": 1825.4000244140625,
+    "entry_date": "2026-12-21",
+    "days_held": 0
+  }
+}
