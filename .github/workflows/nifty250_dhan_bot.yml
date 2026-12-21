@@ -2,7 +2,7 @@ name: Nifty 250 RSI2 Dhan Bot
 
 on:
   schedule:
-    - cron: "45 3 * * 1-5"   # 09:15 IST Mon-Fri (morning only)
+        - cron: "15 9 * * 1-5"   # 14:45 IST Mon-Fri
   workflow_dispatch:
     inputs:
       dry_run:
