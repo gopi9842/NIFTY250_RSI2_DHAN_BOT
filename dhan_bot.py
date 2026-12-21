@@ -604,7 +604,7 @@ def handle_active_trade(
     df: pd.DataFrame,
     close_series_map: dict[str, pd.Series],
     sec_map: dict[str, str],
-) -> None:
+) -> bool:
     sym = trade["symbol"]
     sec_id = str(trade.get("security_id") or sec_map.get(sym, "")).strip()
     entry_date_str = trade.get("entry_date", "")
@@ -652,7 +652,11 @@ def handle_active_trade(
                 exit_reason=exit_reason,
             )
             state["active_trade"] = None
+        save_state(state)
+        return True
+
     save_state(state)
+    return False
 
 
 def handle_entries(
@@ -748,8 +752,11 @@ def main() -> None:
     trade = state.get("active_trade")
 
     if trade:
-        handle_active_trade(client, cfg, state, trade, df, close_series_map, sec_map)
-    else:
+        sold = handle_active_trade(client, cfg, state, trade, df, close_series_map, sec_map)
+        if sold:
+            print("[RE-ENTRY] Sell completed; scanning for a new entry in the same run.")
+
+    if not state.get("active_trade"):
         index_filter_ok, _ = fetch_index_regime(cfg)
         handle_entries(client, cfg, state, df, sec_map, index_filter_ok=index_filter_ok)
 
