@@ -52,7 +52,13 @@ TRADE_LOG_COLUMNS = (
 )
 
 TERMINAL_FAILED_STATUSES = {"REJECTED", "CANCELLED", "EXPIRED", "DELETED"}
-OPEN_ORDER_STATUSES = {"PENDING", "TRANSIT", "OPEN", "PART_TRADED", "AFTER_MARKET_ORDER_REQ_RECEIVED"}
+OPEN_ORDER_STATUSES = {
+    "PENDING",
+    "TRANSIT",
+    "OPEN",
+    "PART_TRADED",
+    "AFTER_MARKET_ORDER_REQ_RECEIVED",
+}
 
 
 @dataclass(frozen=True)
@@ -60,6 +66,9 @@ class StrategyConfig:
     dry_run: bool
     run_time_ist: str
     run_window_minutes: float
+    amo_window_start_ist: str
+    amo_window_end_ist: str
+    amo_time: str
     only_weekdays: bool
     drop_incomplete_today_bar: bool
     nse_holidays: frozenset[str]
@@ -90,6 +99,16 @@ def parse_bool(value: str | None, default: bool = False) -> bool:
     return default
 
 
+def parse_hhmm_to_mins(value: str, fallback_mins: int) -> int:
+    try:
+        hh, mm = map(int, value.strip().split(":", 1))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return hh * 60 + mm
+    except ValueError:
+        pass
+    return fallback_mins
+
+
 def resolve_dry_run(raw_cfg: dict[str, str]) -> bool:
     env_val = os.getenv("DRY_RUN", "").strip().lower()
     if env_val in {"true", "false"}:
@@ -117,6 +136,9 @@ def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
     for key in (
         "RUN_TIME_IST",
         "RUN_WINDOW_MINUTES",
+        "AMO_WINDOW_START_IST",
+        "AMO_WINDOW_END_IST",
+        "AMO_TIME",
         "ONLY_WEEKDAYS",
         "DROP_INCOMPLETE_TODAY_BAR",
         "NSE_HOLIDAYS",
@@ -147,7 +169,10 @@ def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
     return StrategyConfig(
         dry_run=resolve_dry_run(raw),
         run_time_ist=raw.get("RUN_TIME_IST", "09:15").strip(),
-        run_window_minutes=float(raw.get("RUN_WINDOW_MINUTES", "360")),
+        run_window_minutes=float(raw.get("RUN_WINDOW_MINUTES", "450")),
+        amo_window_start_ist=raw.get("AMO_WINDOW_START_IST", "08:00").strip(),
+        amo_window_end_ist=raw.get("AMO_WINDOW_END_IST", "09:00").strip(),
+        amo_time=(raw.get("AMO_TIME", "OPEN").strip().upper() or "OPEN"),
         only_weekdays=parse_bool(raw.get("ONLY_WEEKDAYS"), default=True),
         drop_incomplete_today_bar=parse_bool(raw.get("DROP_INCOMPLETE_TODAY_BAR"), default=True),
         nse_holidays=holidays,
@@ -165,24 +190,28 @@ def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
         index_ema_period=int(raw.get("INDEX_EMA_PERIOD", "100")),
         order_fill_timeout_s=float(raw.get("ORDER_FILL_TIMEOUT_S", "120")),
         order_fill_poll_s=float(raw.get("ORDER_FILL_POLL_S", "2.0")),
-        block_on_inventory_api_error=parse_bool(raw.get("BLOCK_ON_INVENTORY_API_ERROR"), default=False),
+        block_on_inventory_api_error=parse_bool(
+            raw.get("BLOCK_ON_INVENTORY_API_ERROR"), default=False
+        ),
         first_run_limit_cutoff_ist=raw.get("FIRST_RUN_LIMIT_CUTOFF_IST", "09:45").strip(),
     )
 
 
+def is_premarket_amo_window(cfg: StrategyConfig) -> bool:
+    now_ist = datetime.now(IST)
+    now_mins = now_ist.hour * 60 + now_ist.minute
+    start_mins = parse_hhmm_to_mins(cfg.amo_window_start_ist, 8 * 60)
+    end_mins = parse_hhmm_to_mins(cfg.amo_window_end_ist, 9 * 60)
+    return start_mins <= now_mins <= end_mins
+
+
 def is_first_morning_run(cfg: StrategyConfig, state: dict[str, Any]) -> bool:
-    """True only during the first morning window of the IST day (before cutoff and not yet attempted)."""
     now_ist = datetime.now(IST)
     today_str = now_ist.strftime("%Y-%m-%d")
     if state.get("limit_sell_attempt_date") == today_str:
         return False
 
-    try:
-        hh, mm = map(int, cfg.first_run_limit_cutoff_ist.split(":", 1))
-        cutoff_mins = hh * 60 + mm
-    except ValueError:
-        cutoff_mins = 9 * 60 + 45
-
+    cutoff_mins = parse_hhmm_to_mins(cfg.first_run_limit_cutoff_ist, 9 * 60 + 45)
     now_mins = now_ist.hour * 60 + now_ist.minute
     return now_mins <= cutoff_mins
 
@@ -202,9 +231,18 @@ def passes_schedule_gate(cfg: StrategyConfig) -> bool:
         return False
 
     now_mins = now_ist.hour * 60 + now_ist.minute
-    if not (9 * 60 + 15 <= now_mins <= 15 * 60 + 25):
-        print(f"[GATE] Outside NSE market hours ({now_ist.strftime('%H:%M')} IST); skipping.")
+    amo_start = parse_hhmm_to_mins(cfg.amo_window_start_ist, 8 * 60)
+    amo_end = parse_hhmm_to_mins(cfg.amo_window_end_ist, 9 * 60)
+    in_amo = amo_start <= now_mins <= amo_end
+    in_market = (9 * 60 + 15) <= now_mins <= (15 * 60 + 25)
+
+    if not (in_amo or in_market):
+        print(f"[GATE] Outside AMO & NSE market windows ({now_ist.strftime('%H:%M')} IST); skipping.")
         return False
+
+    if in_amo:
+        print(f"[GATE] Passed pre-market AMO window: IST={now_ist.strftime('%H:%M')}.")
+        return True
 
     try:
         hh, mm = map(int, cfg.run_time_ist.split(":", 1))
@@ -222,7 +260,7 @@ def passes_schedule_gate(cfg: StrategyConfig) -> bool:
         return False
 
     print(
-        f"[GATE] Passed: IST={now_ist.strftime('%H:%M')} "
+        f"[GATE] Passed market window: IST={now_ist.strftime('%H:%M')} "
         f"within {cfg.run_time_ist} +/-{cfg.run_window_minutes:.0f}m."
     )
     return True
@@ -251,7 +289,9 @@ def resolve_dhan_access_token(client_id: str, proxy_url: str) -> str:
                 data = resp.json()
                 token = (
                     data.get("accessToken")
-                    or (data.get("data", {}) if isinstance(data.get("data"), dict) else {}).get("accessToken")
+                    or (data.get("data", {}) if isinstance(data.get("data"), dict) else {}).get(
+                        "accessToken"
+                    )
                     or ""
                 )
                 if token:
@@ -287,7 +327,11 @@ def _extract_order_id(order_resp: dict[str, Any]) -> str:
 def _extract_fill_price(order_status: dict[str, Any], fallback: float) -> float:
     if not isinstance(order_status, dict):
         return fallback
-    payload = order_status.get("data") if isinstance(order_status.get("data"), dict) else order_status
+    payload = (
+        order_status.get("data")
+        if isinstance(order_status.get("data"), dict)
+        else order_status
+    )
     for key in ("averageTradedPrice", "avgPrice", "tradedPrice", "price"):
         val = payload.get(key)
         if val is not None:
@@ -305,7 +349,9 @@ class DhanClient:
         self.client_id = client_id.strip()
         self.access_token = access_token.strip()
         self.proxy_url = proxy_url.strip()
-        self.proxies = {"http": self.proxy_url, "https": self.proxy_url} if self.proxy_url else None
+        self.proxies = (
+            {"http": self.proxy_url, "https": self.proxy_url} if self.proxy_url else None
+        )
 
     def headers(self) -> dict[str, str]:
         return {
@@ -378,7 +424,6 @@ class DhanClient:
             return None
 
     def find_open_order(self, security_id: str, side: str) -> dict[str, Any] | None:
-        """Return an active/open order matching security_id and transactionType, if any."""
         rows = self._fetch_rows("orders")
         if not rows:
             return None
@@ -394,8 +439,23 @@ class DhanClient:
                 return row
         return None
 
+    def cancel_order(self, order_id: str) -> bool:
+        if not order_id:
+            return False
+        try:
+            resp = requests.delete(
+                f"{DHAN_BASE}/orders/{order_id}",
+                headers=self.headers(),
+                proxies=self.proxies,
+                timeout=20,
+            )
+            print(f"[ORDER_CANCEL] order_id={order_id} status={resp.status_code}")
+            return resp.ok
+        except Exception as exc:
+            print(f"[ORDER_CANCEL_WARN] order_id={order_id} error={exc}")
+            return False
+
     def get_open_inventory_sets(self) -> tuple[set[str], set[str], bool]:
-        """Return (security_ids, symbols, had_api_error) across /positions and /holdings."""
         pos_rows = self._fetch_rows("positions")
         hold_rows = self._fetch_rows("holdings")
         had_api_error = pos_rows is None and hold_rows is None
@@ -440,7 +500,6 @@ class DhanClient:
         symbol: str = "",
         block_on_api_error: bool = False,
     ) -> bool | None:
-        """Return True if held in /positions or /holdings, False if absent, None if API failed."""
         target_sec = str(security_id or "").strip()
         target_sym = str(symbol or "").strip().upper()
         if not target_sec and not target_sym:
@@ -464,10 +523,17 @@ class DhanClient:
             timeout=20,
         )
         if not resp.ok:
-            print(f"[ORDER_POLL_ERROR] order_id={order_id} status={resp.status_code} body={resp.text[:300]}")
+            print(
+                f"[ORDER_POLL_ERROR] order_id={order_id} "
+                f"status={resp.status_code} body={resp.text[:300]}"
+            )
             resp.raise_for_status()
         data = resp.json()
-        return data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
+        return (
+            data.get("data")
+            if isinstance(data, dict) and isinstance(data.get("data"), dict)
+            else data
+        )
 
     def wait_for_fill(
         self,
@@ -483,17 +549,26 @@ class DhanClient:
         while True:
             last_status = self.get_order_status(order_id)
             status = str(last_status.get("orderStatus", "")).strip().upper()
-            filled_qty = int(last_status.get("filledQty") or last_status.get("tradedQty") or 0)
+            filled_qty = int(
+                last_status.get("filledQty") or last_status.get("tradedQty") or 0
+            )
 
             if status != last_log_status:
-                print(f"[ORDER_STATUS] order_id={order_id} status={status} filled_qty={filled_qty}/{expected_qty}")
+                print(
+                    f"[ORDER_STATUS] order_id={order_id} status={status} "
+                    f"filled_qty={filled_qty}/{expected_qty}"
+                )
                 last_log_status = status
 
             if status == "TRADED" or (expected_qty > 0 and filled_qty >= expected_qty):
                 return last_status
 
             if status in TERMINAL_FAILED_STATUSES:
-                reason = last_status.get("omsErrorDescription") or last_status.get("reason") or last_status
+                reason = (
+                    last_status.get("omsErrorDescription")
+                    or last_status.get("reason")
+                    or last_status
+                )
                 raise RuntimeError(f"Order {order_id} failed with status={status}: {reason}")
 
             if time.monotonic() >= deadline:
@@ -512,6 +587,8 @@ class DhanClient:
         dry_run: bool,
         order_type: str = "MARKET",
         limit_price: float = 0.0,
+        after_market_order: bool = False,
+        amo_time: str = "OPEN",
         wait_until_filled: bool = True,
         timeout_s: float = 120.0,
         poll_s: float = 2.0,
@@ -527,10 +604,13 @@ class DhanClient:
 
         corr_id = f"swing-{sec_id}-{int(datetime.now(timezone.utc).timestamp())}"[:30]
         if dry_run:
-            print(f"[DRY_RUN] {side} {qty} sec_id={sec_id} type={order_type} price={price:.2f} (corr_id={corr_id})")
-            return {"dry_run": True, "orderStatus": "TRADED"}
+            print(
+                f"[DRY_RUN] {side} {qty} sec_id={sec_id} type={order_type} "
+                f"price={price:.2f} amo={after_market_order} (corr_id={corr_id})"
+            )
+            return {"dry_run": True, "orderId": f"DRY-{corr_id}", "orderStatus": "TRADED"}
 
-        payload = {
+        payload: dict[str, Any] = {
             "dhanClientId": self.client_id,
             "correlationId": corr_id,
             "transactionType": side,
@@ -541,7 +621,11 @@ class DhanClient:
             "securityId": sec_id,
             "quantity": int(qty),
             "price": price,
+            "afterMarketOrder": bool(after_market_order),
         }
+        if after_market_order:
+            payload["amoTime"] = amo_time
+
         resp = requests.post(
             f"{DHAN_BASE}/orders",
             headers=self.headers(),
@@ -553,20 +637,23 @@ class DhanClient:
             print(f"[DHAN_ERROR] status={resp.status_code} body={resp.text}")
             resp.raise_for_status()
         result = resp.json()
-        print(f"[LIVE_ORDER] {side} {qty} sec_id={sec_id} type={order_type} price={price:.2f} -> {result}")
+        print(
+            f"[LIVE_ORDER] {side} {qty} sec_id={sec_id} type={order_type} "
+            f"price={price:.2f} amo={after_market_order} -> {result}"
+        )
 
         order_id = _extract_order_id(result)
         if not order_id:
             raise RuntimeError(f"Dhan order response missing orderId: {result}")
+        result["orderId"] = order_id
 
-        if wait_until_filled:
+        if wait_until_filled and not after_market_order:
             fill_info = self.wait_for_fill(
                 order_id=order_id,
                 expected_qty=int(qty),
                 timeout_s=timeout_s,
                 poll_s=poll_s,
             )
-            result["orderId"] = order_id
             result["fill_info"] = fill_info
         return result
 
@@ -578,11 +665,19 @@ def load_symbols() -> list[str]:
         if path.suffix.lower() == ".csv":
             df = pd.read_csv(path)
             col = next(
-                (c for c in ("Symbol", "SYMBOL", "Ticker", "TICKER", "SYMBOL_NAME") if c in df.columns),
+                (
+                    c
+                    for c in ("Symbol", "SYMBOL", "Ticker", "TICKER", "SYMBOL_NAME")
+                    if c in df.columns
+                ),
                 None,
             )
             if col:
-                symbols = [str(s).strip().upper() for s in df[col].dropna().tolist() if str(s).strip()]
+                symbols = [
+                    str(s).strip().upper()
+                    for s in df[col].dropna().tolist()
+                    if str(s).strip()
+                ]
                 print(f"[SYMBOLS] Loaded {len(symbols)} symbols from {path} (column: {col}).")
                 return symbols
         else:
@@ -614,7 +709,9 @@ def load_security_map() -> dict[str, str]:
                     or row.get("SEM_TRADING_SYMBOL")
                     or ""
                 ).strip().upper()
-                sec_id = (row.get("SECURITY_ID") or row.get("SEM_SMST_SECURITY_ID") or "").strip()
+                sec_id = (
+                    row.get("SECURITY_ID") or row.get("SEM_SMST_SECURITY_ID") or ""
+                ).strip()
                 if sym and sec_id:
                     mapping[sym] = sec_id
     return mapping
@@ -629,7 +726,6 @@ def compute_rsi(series: pd.Series, period: int = 2) -> pd.Series:
 
 
 def fetch_index_regime(cfg: StrategyConfig) -> tuple[bool, str]:
-    """Return (allowed, summary) for the index EMA entry gate (fail-closed on errors)."""
     if not cfg.index_filter_enabled:
         print("[REGIME] Index filter disabled; allowing entries.")
         return True, "disabled"
@@ -680,7 +776,9 @@ def fetch_index_regime(cfg: StrategyConfig) -> tuple[bool, str]:
     return allowed, info
 
 
-def fetch_indicators(symbols: list[str], cfg: StrategyConfig) -> tuple[pd.DataFrame, dict[str, pd.Series]]:
+def fetch_indicators(
+    symbols: list[str], cfg: StrategyConfig
+) -> tuple[pd.DataFrame, dict[str, pd.Series]]:
     if not symbols:
         return pd.DataFrame(), {}
 
@@ -753,7 +851,11 @@ def elapsed_trading_days(
         return int(sum(1 for d in pd.to_datetime(close_series.index).date if d > entry_dt))
 
     today_ist = datetime.now(IST).date()
-    return 0 if today_ist <= entry_dt else int(np.busday_count(entry_dt.isoformat(), today_ist.isoformat()))
+    return (
+        0
+        if today_ist <= entry_dt
+        else int(np.busday_count(entry_dt.isoformat(), today_ist.isoformat()))
+    )
 
 
 def load_trade_log() -> list[dict[str, str]]:
@@ -850,30 +952,55 @@ def close_trade_log(
 
 
 def load_state() -> dict[str, Any]:
+    defaults: dict[str, Any] = {
+        "active_trade": None,
+        "last_sold_symbol": None,
+        "last_sold_date": None,
+        "limit_sell_attempt_date": None,
+        "amo_order_id": None,
+        "amo_order_date": None,
+    }
     if not STATE_PATH.exists():
-        return {
-            "active_trade": None,
-            "last_sold_symbol": None,
-            "last_sold_date": None,
-            "limit_sell_attempt_date": None,
-        }
+        return dict(defaults)
     data = json.loads(STATE_PATH.read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict):
-        return {
-            "active_trade": None,
-            "last_sold_symbol": None,
-            "last_sold_date": None,
-            "limit_sell_attempt_date": None,
-        }
-    data.setdefault("active_trade", None)
-    data.setdefault("last_sold_symbol", None)
-    data.setdefault("last_sold_date", None)
-    data.setdefault("limit_sell_attempt_date", None)
+        return dict(defaults)
+    for k, v in defaults.items():
+        data.setdefault(k, v)
     return data
 
 
 def save_state(state: dict[str, Any]) -> None:
     STATE_PATH.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+
+def _finalize_exit_state(
+    state: dict[str, Any],
+    trade: dict[str, Any],
+    sym: str,
+    qty: int,
+    entry_date_str: str,
+    entry_price: float,
+    exit_price: float,
+    exit_reason: str,
+    today_ist: str,
+) -> None:
+    close_trade_log(
+        trade_id=trade.get("trade_id"),
+        symbol=sym,
+        qty=qty,
+        entry_date=entry_date_str,
+        entry_price=entry_price,
+        exit_date=today_ist,
+        exit_price=exit_price,
+        exit_reason=exit_reason,
+    )
+    state["active_trade"] = None
+    state["amo_order_id"] = None
+    state["amo_order_date"] = None
+    state["last_sold_symbol"] = sym
+    state["last_sold_date"] = today_ist
+    save_state(state)
 
 
 def handle_active_trade(
@@ -884,6 +1011,7 @@ def handle_active_trade(
     df: pd.DataFrame,
     close_series_map: dict[str, pd.Series],
     sec_map: dict[str, str],
+    amo_mode: bool = False,
 ) -> bool:
     sym = trade["symbol"]
     sec_id = str(trade.get("security_id") or sec_map.get(sym, "")).strip()
@@ -911,65 +1039,137 @@ def handle_active_trade(
     hold_exit = days_held >= cfg.max_hold_days
     exit_hit = hold_exit or sma_exit
     exit_reason = (
-        "BOTH" if (hold_exit and sma_exit)
-        else "SMA_EXIT" if sma_exit
-        else "MAX_HOLD_DAYS" if hold_exit
+        "BOTH"
+        if (hold_exit and sma_exit)
+        else "SMA_EXIT"
+        if sma_exit
+        else "MAX_HOLD_DAYS"
+        if hold_exit
         else ""
     )
 
     print(
-        f"[EXIT_CHECK] {sym} entry_date={entry_date_str} "
-        f"days_held={days_held} max_hold_days={cfg.max_hold_days} exit_hit={exit_hit} sma={sma_price:.2f}"
+        f"[EXIT_CHECK] {sym} entry_date={entry_date_str} days_held={days_held} "
+        f"max_hold_days={cfg.max_hold_days} exit_hit={exit_hit} sma={sma_price:.2f} amo_mode={amo_mode}"
     )
-    if exit_hit:
-        today_ist = datetime.now(IST).strftime("%Y-%m-%d")
-        if not cfg.dry_run:
-            open_sell = client.find_open_order(sec_id, "SELL")
-            if open_sell is not None:
-                open_id = _extract_order_id(open_sell)
-                print(f"[SKIP_SELL] Open SELL order already exists for {sym} (order_id={open_id}).")
-                save_state(state)
-                return False
+    if not exit_hit:
+        save_state(state)
+        return False
 
-        use_limit = sma_price > 0 and is_first_morning_run(cfg, state)
-        order_type = "LIMIT" if use_limit else "MARKET"
-        limit_price = round_to_tick(sma_price) if use_limit else 0.0
+    today_ist = datetime.now(IST).strftime("%Y-%m-%d")
 
-        if use_limit and not cfg.dry_run:
-            state["limit_sell_attempt_date"] = today_ist
+    # 1. Check if a previously queued AMO order already filled or is still open.
+    amo_id = str(state.get("amo_order_id") or "").strip()
+    if amo_id and not cfg.dry_run and not amo_mode:
+        try:
+            amo_status = client.get_order_status(amo_id)
+            st = str(amo_status.get("orderStatus", "")).strip().upper()
+            filled_qty = int(amo_status.get("filledQty") or amo_status.get("tradedQty") or 0)
+            print(f"[AMO_STATUS] order_id={amo_id} status={st} filled={filled_qty}/{qty}")
+            if st == "TRADED" or (qty > 0 and filled_qty >= qty):
+                actual_exit = _extract_fill_price(amo_status, exit_price)
+                _finalize_exit_state(
+                    state, trade, sym, qty, entry_date_str, entry_price, actual_exit, exit_reason, today_ist
+                )
+                return True
+            if st in OPEN_ORDER_STATUSES:
+                if hold_exit:
+                    print(f"[AMO_FALLBACK] Day {days_held} reached; cancelling AMO {amo_id} for MARKET exit.")
+                    client.cancel_order(amo_id)
+                else:
+                    print(f"[AMO_PENDING] Keeping LIMIT AMO {amo_id} open (days_held={days_held} < {cfg.max_hold_days}).")
+                    save_state(state)
+                    return False
+        except Exception as exc:
+            print(f"[AMO_CHECK_WARN] order_id={amo_id} error={exc}")
+
+    # 2. Prevent duplicate SELL orders.
+    if not cfg.dry_run:
+        open_sell = client.find_open_order(sec_id, "SELL")
+        if open_sell is not None:
+            open_id = _extract_order_id(open_sell)
+            print(f"[SKIP_SELL] Open SELL order already exists for {sym} (order_id={open_id}).")
             save_state(state)
+            return False
 
+    # 3. Pre-market AMO run: queue LIMIT sell at SMA(5) for market open.
+    if amo_mode:
+        if state.get("limit_sell_attempt_date") == today_ist:
+            print(f"[AMO_SKIP] Already attempted LIMIT sell today ({today_ist}).")
+            save_state(state)
+            return False
+        if sma_price <= 0:
+            print(f"[AMO_SKIP] Invalid SMA(5)={sma_price:.2f}; skipping AMO.")
+            save_state(state)
+            return False
+
+        limit_price = round_to_tick(sma_price)
         order_resp = client.place_cnc_order(
             sec_id,
             "SELL",
             qty,
             cfg.dry_run,
-            order_type=order_type,
+            order_type="LIMIT",
             limit_price=limit_price,
-            wait_until_filled=not cfg.dry_run,
-            timeout_s=cfg.order_fill_timeout_s,
-            poll_s=cfg.order_fill_poll_s,
+            after_market_order=True,
+            amo_time=cfg.amo_time,
+            wait_until_filled=False,
         )
-        actual_exit_price = _extract_fill_price(order_resp.get("fill_info", {}), limit_price or exit_price)
         if not cfg.dry_run:
-            close_trade_log(
-                trade_id=trade.get("trade_id"),
-                symbol=sym,
-                qty=qty,
-                entry_date=entry_date_str,
-                entry_price=entry_price,
-                exit_date=today_ist,
-                exit_price=actual_exit_price,
-                exit_reason=exit_reason,
-            )
-            state["active_trade"] = None
-            state["last_sold_symbol"] = sym
-            state["last_sold_date"] = today_ist
+            state["amo_order_id"] = _extract_order_id(order_resp)
+            state["amo_order_date"] = today_ist
+            state["limit_sell_attempt_date"] = today_ist
         save_state(state)
-        return True
+        return False
 
-    save_state(state)
-    return False
+    # 4. Market-hours runs: first-run LIMIT at SMA(5), or MARKET ONLY on Day 5+.
+    first_run_ok = is_first_morning_run(cfg, state)
+    if sma_price > 0 and first_run_ok:
+        order_type = "LIMIT"
+        limit_price = round_to_tick(sma_price)
+    elif hold_exit:
+        order_type = "MARKET"
+        limit_price = 0.0
+    else:
+        print(
+            f"[HOLD] {sym} SMA_EXIT triggered, but days_held={days_held} < {cfg.max_hold_days} "
+            f"and first-run LIMIT window is closed; skipping MARKET sell."
+        )
+        save_state(state)
+        return False
+
+    if order_type == "LIMIT" and not cfg.dry_run:
+        state["limit_sell_attempt_date"] = today_ist
+        save_state(state)
+
+    order_resp = client.place_cnc_order(
+        sec_id,
+        "SELL",
+        qty,
+        cfg.dry_run,
+        order_type=order_type,
+        limit_price=limit_price,
+        after_market_order=False,
+        wait_until_filled=not cfg.dry_run,
+        timeout_s=cfg.order_fill_timeout_s,
+        poll_s=cfg.order_fill_poll_s,
+    )
+    actual_exit_price = _extract_fill_price(
+        order_resp.get("fill_info", {}), limit_price or exit_price
+    )
+    if not cfg.dry_run:
+        _finalize_exit_state(
+            state,
+            trade,
+            sym,
+            qty,
+            entry_date_str,
+            entry_price,
+            actual_exit_price,
+            exit_reason,
+            today_ist,
+        )
+    return True
 
 
 def handle_entries(
@@ -1016,7 +1216,9 @@ def handle_entries(
                 block_on_api_error=cfg.block_on_inventory_api_error,
             )
             if held is True:
-                print(f"[SKIP] {sym} (sec_id={sec_id}) already exists in Dhan positions or holdings.")
+                print(
+                    f"[SKIP] {sym} (sec_id={sec_id}) already exists in Dhan positions or holdings."
+                )
                 continue
 
         qty = cfg.test_qty if cfg.test_qty > 0 else max(1, int(cfg.capital // row["close"]))
@@ -1035,6 +1237,7 @@ def handle_entries(
             cfg.dry_run,
             order_type="MARKET",
             limit_price=0.0,
+            after_market_order=False,
             wait_until_filled=not cfg.dry_run,
             timeout_s=cfg.order_fill_timeout_s,
             poll_s=cfg.order_fill_poll_s,
@@ -1051,7 +1254,9 @@ def handle_entries(
                 "days_held": 0,
             }
             save_state(state)
-            append_open_trade_log(trade_id, sym, sec_id, qty, entry_date_ist, actual_entry_price)
+            append_open_trade_log(
+                trade_id, sym, sec_id, qty, entry_date_ist, actual_entry_price
+            )
         break
 
 
@@ -1073,16 +1278,13 @@ def main() -> None:
         proxy_url=proxy_url,
     )
 
+    amo_mode = is_premarket_amo_window(cfg)
     print(
         f"[CONFIG] source={CONFIG_PATH} (exists={CONFIG_PATH.exists()}) "
-        f"DRY_RUN={cfg.dry_run}, RUN_TIME_IST={cfg.run_time_ist}+/-{cfg.run_window_minutes:.0f}m, "
+        f"DRY_RUN={cfg.dry_run}, AMO_MODE={amo_mode}, "
+        f"AMO_WINDOW={cfg.amo_window_start_ist}-{cfg.amo_window_end_ist}({cfg.amo_time}), "
         f"FIRST_RUN_LIMIT_CUTOFF_IST={cfg.first_run_limit_cutoff_ist}, "
-        f"DROP_TODAY_BAR={cfg.drop_incomplete_today_bar}, CAPITAL={cfg.capital}, "
         f"MAX_HOLD_DAYS={cfg.max_hold_days}, TEST_QTY={cfg.test_qty}, "
-        f"EMA={cfg.ema_period}, SMA_EXIT={cfg.sma_exit_period}, "
-        f"RSI({cfg.rsi_period})<{cfg.rsi_buy_threshold}, "
-        f"INDEX_FILTER={cfg.index_filter_enabled}({cfg.index_symbol}>EMA{cfg.index_ema_period}), "
-        f"FILL_TIMEOUT={cfg.order_fill_timeout_s:.0f}s, "
         f"BLOCK_INV_ERR={cfg.block_on_inventory_api_error}"
     )
 
@@ -1098,9 +1300,15 @@ def main() -> None:
     trade = state.get("active_trade")
 
     if trade:
-        sold = handle_active_trade(client, cfg, state, trade, df, close_series_map, sec_map)
+        sold = handle_active_trade(
+            client, cfg, state, trade, df, close_series_map, sec_map, amo_mode=amo_mode
+        )
         if sold:
-            print("[EXIT] Sell filled; deferring buy scan to the next scheduled run.")
+            print("[EXIT] Sell confirmed; deferring buy scan to the next scheduled run.")
+        return
+
+    if amo_mode:
+        print("[AMO_MODE] No active trade; skipping buy scan during pre-market window.")
         return
 
     excluded_symbols: set[str] = set()
