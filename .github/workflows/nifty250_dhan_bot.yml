@@ -10,6 +10,22 @@ on:
         description: "Optional override (true/false; leave blank to use bot_config.txt)"
         required: false
         default: ""
+      close_trade:
+        description: "Manually close active_trade now"
+        type: boolean
+        required: false
+        default: false
+      sell_type:
+        description: "Order type for manual close"
+        type: choice
+        options:
+          - MARKET
+          - LIMIT
+        default: MARKET
+      limit_price:
+        description: "Limit price (only used when sell_type is LIMIT)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -49,6 +65,7 @@ jobs:
           DHAN_TOTP_SECRET: ${{ secrets.DHAN_TOTP_SECRET }}
           PROXY_URL: ${{ secrets.PROXY_URL }}
           DRY_RUN: ${{ inputs.dry_run }}
+          FORCE_CLOSE_TRADE: ${{ inputs.close_trade }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           DRY_RUN_LC="$(printf '%s' "${DRY_RUN:-}" | tr '[:upper:]' '[:lower:]')"
@@ -60,7 +77,15 @@ jobs:
             echo "ERROR: PROXY_URL is required for live Dhan orders."
             exit 1
           fi
-          python dhan_bot.py
+
+          ARGS=""
+          if [ "${{ inputs.close_trade }}" = "true" ]; then
+            ARGS="--close-trade --yes --sell-type ${{ inputs.sell_type }}"
+            if [ "${{ inputs.sell_type }}" = "LIMIT" ] && [ -n "${{ inputs.limit_price }}" ]; then
+              ARGS="$ARGS --limit-price ${{ inputs.limit_price }}"
+            fi
+          fi
+          python dhan_bot.py $ARGS
 
       - name: Commit state and trade log
         run: |
