@@ -138,7 +138,7 @@ def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
     return StrategyConfig(
         dry_run=resolve_dry_run(raw),
         run_time_ist=raw.get("RUN_TIME_IST", "09:15").strip(),
-        run_window_minutes=float(raw.get("RUN_WINDOW_MINUTES", "60")),
+        run_window_minutes=float(raw.get("RUN_WINDOW_MINUTES", "360")),
         only_weekdays=parse_bool(raw.get("ONLY_WEEKDAYS"), default=True),
         drop_incomplete_today_bar=parse_bool(raw.get("DROP_INCOMPLETE_TODAY_BAR"), default=True),
         nse_holidays=holidays,
