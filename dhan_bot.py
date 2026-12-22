@@ -76,6 +76,7 @@ class StrategyConfig:
     index_ema_period: int
     order_fill_timeout_s: float
     order_fill_poll_s: float
+    block_on_inventory_api_error: bool
 
 
 def parse_bool(value: str | None, default: bool = False) -> bool:
@@ -127,6 +128,7 @@ def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
         "INDEX_EMA_PERIOD",
         "ORDER_FILL_TIMEOUT_S",
         "ORDER_FILL_POLL_S",
+        "BLOCK_ON_INVENTORY_API_ERROR",
     ):
         env_val = os.getenv(key, "").strip()
         if env_val:
@@ -156,6 +158,7 @@ def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
         index_ema_period=int(raw.get("INDEX_EMA_PERIOD", "100")),
         order_fill_timeout_s=float(raw.get("ORDER_FILL_TIMEOUT_S", "120")),
         order_fill_poll_s=float(raw.get("ORDER_FILL_POLL_S", "2.0")),
+        block_on_inventory_api_error=parse_bool(raw.get("BLOCK_ON_INVENTORY_API_ERROR"), default=False),
     )
 
 
@@ -171,6 +174,11 @@ def passes_schedule_gate(cfg: StrategyConfig) -> bool:
     today_str = now_ist.strftime("%Y-%m-%d")
     if today_str in cfg.nse_holidays:
         print(f"[GATE] NSE holiday ({today_str}); skipping scheduled run.")
+        return False
+
+    now_mins = now_ist.hour * 60 + now_ist.minute
+    if not (9 * 60 + 15 <= now_mins <= 15 * 60 + 25):
+        print(f"[GATE] Outside NSE market hours ({now_ist.strftime('%H:%M')} IST); skipping.")
         return False
 
     try:
@@ -307,6 +315,104 @@ class DhanClient:
                 print(f"[AUTH] Response body: {resp.text[:300]}")
         except Exception as exc:
             print(f"[AUTH] Read-only check error: {exc}")
+
+    @staticmethod
+    def _extract_security_id(row: dict[str, Any]) -> str:
+        for key in ("securityId", "security_id", "SEM_SMST_SECURITY_ID"):
+            val = row.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        return ""
+
+    @staticmethod
+    def _extract_symbol(row: dict[str, Any]) -> str:
+        for key in ("tradingSymbol", "symbolName", "SYMBOL_NAME", "TRADING_SYMBOL"):
+            val = row.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip().upper()
+        return ""
+
+    def _fetch_rows(self, endpoint: str) -> list[dict[str, Any]] | None:
+        if not self.access_token:
+            return None
+        try:
+            resp = requests.get(
+                f"{DHAN_BASE}/{endpoint}",
+                headers=self.headers(),
+                proxies=self.proxies,
+                timeout=20,
+            )
+            if not resp.ok:
+                print(f"[DHAN_WARN] /{endpoint} status={resp.status_code} body={resp.text[:200]}")
+                return None
+            payload = resp.json()
+            rows = payload.get("data", payload) if isinstance(payload, dict) else payload
+            return rows if isinstance(rows, list) else None
+        except Exception as exc:
+            print(f"[DHAN_WARN] /{endpoint} error: {exc}")
+            return None
+
+    def get_open_inventory_sets(self) -> tuple[set[str], set[str], bool]:
+        """Return (security_ids, symbols, had_api_error) across /positions and /holdings."""
+        pos_rows = self._fetch_rows("positions")
+        hold_rows = self._fetch_rows("holdings")
+        had_api_error = pos_rows is None and hold_rows is None
+
+        sec_ids: set[str] = set()
+        symbols: set[str] = set()
+
+        for row in pos_rows or []:
+            if not isinstance(row, dict):
+                continue
+            net_qty = float(row.get("netQty") or row.get("buyQty") or 0)
+            if net_qty > 0:
+                sec_id = self._extract_security_id(row)
+                sym = self._extract_symbol(row)
+                if sec_id:
+                    sec_ids.add(sec_id)
+                if sym:
+                    symbols.add(sym)
+
+        for row in hold_rows or []:
+            if not isinstance(row, dict):
+                continue
+            qty = float(
+                row.get("totalQty")
+                or row.get("availableQty")
+                or row.get("holdingQty")
+                or 0
+            )
+            if qty > 0:
+                sec_id = self._extract_security_id(row)
+                sym = self._extract_symbol(row)
+                if sec_id:
+                    sec_ids.add(sec_id)
+                if sym:
+                    symbols.add(sym)
+
+        return sec_ids, symbols, had_api_error
+
+    def has_open_position_or_holding(
+        self,
+        security_id: str,
+        symbol: str = "",
+        block_on_api_error: bool = False,
+    ) -> bool | None:
+        """Return True if held in /positions or /holdings, False if absent, None if API failed."""
+        target_sec = str(security_id or "").strip()
+        target_sym = str(symbol or "").strip().upper()
+        if not target_sec and not target_sym:
+            return None
+
+        sec_ids, symbols, had_api_error = self.get_open_inventory_sets()
+        if had_api_error:
+            return True if block_on_api_error else None
+
+        if target_sec and target_sec in sec_ids:
+            return True
+        if target_sym and target_sym in symbols:
+            return True
+        return False
 
     def get_order_status(self, order_id: str) -> dict[str, Any]:
         resp = requests.get(
@@ -696,11 +802,13 @@ def close_trade_log(
 
 def load_state() -> dict[str, Any]:
     if not STATE_PATH.exists():
-        return {"active_trade": None}
+        return {"active_trade": None, "last_sold_symbol": None, "last_sold_date": None}
     data = json.loads(STATE_PATH.read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict):
-        return {"active_trade": None}
+        return {"active_trade": None, "last_sold_symbol": None, "last_sold_date": None}
     data.setdefault("active_trade", None)
+    data.setdefault("last_sold_symbol", None)
+    data.setdefault("last_sold_date", None)
     return data
 
 
@@ -761,6 +869,7 @@ def handle_active_trade(
             poll_s=cfg.order_fill_poll_s,
         )
         actual_exit_price = _extract_fill_price(order_resp.get("fill_info", {}), exit_price)
+        today_ist = datetime.now(IST).strftime("%Y-%m-%d")
         if not cfg.dry_run:
             close_trade_log(
                 trade_id=trade.get("trade_id"),
@@ -768,11 +877,13 @@ def handle_active_trade(
                 qty=qty,
                 entry_date=entry_date_str,
                 entry_price=entry_price,
-                exit_date=datetime.now(IST).strftime("%Y-%m-%d"),
+                exit_date=today_ist,
                 exit_price=actual_exit_price,
                 exit_reason=exit_reason,
             )
             state["active_trade"] = None
+            state["last_sold_symbol"] = sym
+            state["last_sold_date"] = today_ist
         save_state(state)
         return True
 
@@ -787,6 +898,7 @@ def handle_entries(
     df: pd.DataFrame,
     sec_map: dict[str, str],
     index_filter_ok: bool = True,
+    excluded_symbols: set[str] | None = None,
 ) -> None:
     if not index_filter_ok:
         print(
@@ -799,14 +911,28 @@ def handle_entries(
         print("[SCAN] No indicator rows available.")
         return
 
-    candidates = df[(df["close"] > df["ema"]) & (df["rsi"] < cfg.rsi_buy_threshold)].sort_values("rsi")
-    print(f"[SCAN] Candidates found: {len(candidates)}")
+    excluded = {s.strip().upper() for s in (excluded_symbols or set()) if s}
+    candidates = df[(df["close"] > df["ema"]) & (df["rsi"] < cfg.rsi_buy_threshold)].copy()
+    if excluded:
+        candidates = candidates[~candidates["symbol"].str.upper().isin(excluded)]
+    candidates = candidates.sort_values("rsi")
+    print(f"[SCAN] Candidates found: {len(candidates)} (excluded={sorted(excluded)})")
 
     for _, row in candidates.iterrows():
-        sym = row["symbol"]
+        sym = str(row["symbol"]).strip().upper()
         sec_id = sec_map.get(sym)
         if not sec_id:
             continue
+
+        if not cfg.dry_run:
+            held = client.has_open_position_or_holding(
+                security_id=sec_id,
+                symbol=sym,
+                block_on_api_error=cfg.block_on_inventory_api_error,
+            )
+            if held is True:
+                print(f"[SKIP] {sym} (sec_id={sec_id}) already exists in Dhan positions or holdings.")
+                continue
 
         qty = cfg.test_qty if cfg.test_qty > 0 else max(1, int(cfg.capital // row["close"]))
         signal_price = float(row["close"])
@@ -868,7 +994,8 @@ def main() -> None:
         f"EMA={cfg.ema_period}, SMA_EXIT={cfg.sma_exit_period}, "
         f"RSI({cfg.rsi_period})<{cfg.rsi_buy_threshold}, "
         f"INDEX_FILTER={cfg.index_filter_enabled}({cfg.index_symbol}>EMA{cfg.index_ema_period}), "
-        f"FILL_TIMEOUT={cfg.order_fill_timeout_s:.0f}s"
+        f"FILL_TIMEOUT={cfg.order_fill_timeout_s:.0f}s, "
+        f"BLOCK_INV_ERR={cfg.block_on_inventory_api_error}"
     )
 
     client.verify_egress_ip()
@@ -885,11 +1012,24 @@ def main() -> None:
     if trade:
         sold = handle_active_trade(client, cfg, state, trade, df, close_series_map, sec_map)
         if sold:
-            print("[RE-ENTRY] Sell filled; scanning for a new entry in the same run.")
+            print("[EXIT] Sell filled; deferring buy scan to the next scheduled run.")
+        return
 
-    if not state.get("active_trade"):
-        index_filter_ok, _ = fetch_index_regime(cfg)
-        handle_entries(client, cfg, state, df, sec_map, index_filter_ok=index_filter_ok)
+    excluded_symbols: set[str] = set()
+    today_ist = datetime.now(IST).strftime("%Y-%m-%d")
+    if state.get("last_sold_date") == today_ist and state.get("last_sold_symbol"):
+        excluded_symbols.add(str(state["last_sold_symbol"]).strip().upper())
+
+    index_filter_ok, _ = fetch_index_regime(cfg)
+    handle_entries(
+        client,
+        cfg,
+        state,
+        df,
+        sec_map,
+        index_filter_ok=index_filter_ok,
+        excluded_symbols=excluded_symbols,
+    )
 
 
 if __name__ == "__main__":
