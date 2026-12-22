@@ -52,6 +52,7 @@ TRADE_LOG_COLUMNS = (
 )
 
 TERMINAL_FAILED_STATUSES = {"REJECTED", "CANCELLED", "EXPIRED", "DELETED"}
+OPEN_ORDER_STATUSES = {"PENDING", "TRANSIT", "OPEN", "PART_TRADED", "AFTER_MARKET_ORDER_REQ_RECEIVED"}
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,7 @@ class StrategyConfig:
     order_fill_timeout_s: float
     order_fill_poll_s: float
     block_on_inventory_api_error: bool
+    first_run_limit_cutoff_ist: str
 
 
 def parse_bool(value: str | None, default: bool = False) -> bool:
@@ -93,6 +95,10 @@ def resolve_dry_run(raw_cfg: dict[str, str]) -> bool:
     if env_val in {"true", "false"}:
         return env_val == "true"
     return parse_bool(raw_cfg.get("DRY_RUN"), default=False)
+
+
+def round_to_tick(price: float, tick: float = 0.05) -> float:
+    return round(round(float(price) / tick) * tick, 2)
 
 
 def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
@@ -129,6 +135,7 @@ def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
         "ORDER_FILL_TIMEOUT_S",
         "ORDER_FILL_POLL_S",
         "BLOCK_ON_INVENTORY_API_ERROR",
+        "FIRST_RUN_LIMIT_CUTOFF_IST",
     ):
         env_val = os.getenv(key, "").strip()
         if env_val:
@@ -159,7 +166,25 @@ def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
         order_fill_timeout_s=float(raw.get("ORDER_FILL_TIMEOUT_S", "120")),
         order_fill_poll_s=float(raw.get("ORDER_FILL_POLL_S", "2.0")),
         block_on_inventory_api_error=parse_bool(raw.get("BLOCK_ON_INVENTORY_API_ERROR"), default=False),
+        first_run_limit_cutoff_ist=raw.get("FIRST_RUN_LIMIT_CUTOFF_IST", "09:45").strip(),
     )
+
+
+def is_first_morning_run(cfg: StrategyConfig, state: dict[str, Any]) -> bool:
+    """True only during the first morning window of the IST day (before cutoff and not yet attempted)."""
+    now_ist = datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    if state.get("limit_sell_attempt_date") == today_str:
+        return False
+
+    try:
+        hh, mm = map(int, cfg.first_run_limit_cutoff_ist.split(":", 1))
+        cutoff_mins = hh * 60 + mm
+    except ValueError:
+        cutoff_mins = 9 * 60 + 45
+
+    now_mins = now_ist.hour * 60 + now_ist.minute
+    return now_mins <= cutoff_mins
 
 
 def passes_schedule_gate(cfg: StrategyConfig) -> bool:
@@ -352,6 +377,23 @@ class DhanClient:
             print(f"[DHAN_WARN] /{endpoint} error: {exc}")
             return None
 
+    def find_open_order(self, security_id: str, side: str) -> dict[str, Any] | None:
+        """Return an active/open order matching security_id and transactionType, if any."""
+        rows = self._fetch_rows("orders")
+        if not rows:
+            return None
+        target_sec = str(security_id or "").strip()
+        target_side = str(side or "").strip().upper()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sec_id = self._extract_security_id(row)
+            txn_type = str(row.get("transactionType") or "").strip().upper()
+            status = str(row.get("orderStatus") or "").strip().upper()
+            if sec_id == target_sec and txn_type == target_side and status in OPEN_ORDER_STATUSES:
+                return row
+        return None
+
     def get_open_inventory_sets(self) -> tuple[set[str], set[str], bool]:
         """Return (security_ids, symbols, had_api_error) across /positions and /holdings."""
         pos_rows = self._fetch_rows("positions")
@@ -468,6 +510,8 @@ class DhanClient:
         side: str,
         qty: int,
         dry_run: bool,
+        order_type: str = "MARKET",
+        limit_price: float = 0.0,
         wait_until_filled: bool = True,
         timeout_s: float = 120.0,
         poll_s: float = 2.0,
@@ -476,9 +520,14 @@ class DhanClient:
         if not sec_id:
             raise ValueError(f"Missing security_id for {side} order (qty={qty}).")
 
+        order_type = order_type.strip().upper()
+        price = round_to_tick(limit_price) if order_type == "LIMIT" else 0.0
+        if order_type == "LIMIT" and price <= 0:
+            raise ValueError(f"Invalid limit_price={limit_price} for LIMIT {side} order.")
+
         corr_id = f"swing-{sec_id}-{int(datetime.now(timezone.utc).timestamp())}"[:30]
         if dry_run:
-            print(f"[DRY_RUN] {side} {qty} sec_id={sec_id} (corr_id={corr_id})")
+            print(f"[DRY_RUN] {side} {qty} sec_id={sec_id} type={order_type} price={price:.2f} (corr_id={corr_id})")
             return {"dry_run": True, "orderStatus": "TRADED"}
 
         payload = {
@@ -487,11 +536,11 @@ class DhanClient:
             "transactionType": side,
             "exchangeSegment": "NSE_EQ",
             "productType": "CNC",
-            "orderType": "MARKET",
+            "orderType": order_type,
             "validity": "DAY",
             "securityId": sec_id,
             "quantity": int(qty),
-            "price": 0,
+            "price": price,
         }
         resp = requests.post(
             f"{DHAN_BASE}/orders",
@@ -504,7 +553,7 @@ class DhanClient:
             print(f"[DHAN_ERROR] status={resp.status_code} body={resp.text}")
             resp.raise_for_status()
         result = resp.json()
-        print(f"[LIVE_ORDER] {side} {qty} sec_id={sec_id} -> {result}")
+        print(f"[LIVE_ORDER] {side} {qty} sec_id={sec_id} type={order_type} price={price:.2f} -> {result}")
 
         order_id = _extract_order_id(result)
         if not order_id:
@@ -802,13 +851,24 @@ def close_trade_log(
 
 def load_state() -> dict[str, Any]:
     if not STATE_PATH.exists():
-        return {"active_trade": None, "last_sold_symbol": None, "last_sold_date": None}
+        return {
+            "active_trade": None,
+            "last_sold_symbol": None,
+            "last_sold_date": None,
+            "limit_sell_attempt_date": None,
+        }
     data = json.loads(STATE_PATH.read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict):
-        return {"active_trade": None, "last_sold_symbol": None, "last_sold_date": None}
+        return {
+            "active_trade": None,
+            "last_sold_symbol": None,
+            "last_sold_date": None,
+            "limit_sell_attempt_date": None,
+        }
     data.setdefault("active_trade", None)
     data.setdefault("last_sold_symbol", None)
     data.setdefault("last_sold_date", None)
+    data.setdefault("limit_sell_attempt_date", None)
     return data
 
 
@@ -837,13 +897,16 @@ def handle_active_trade(
     trade["days_held"] = days_held
 
     row = df[df["symbol"] == sym] if not df.empty else pd.DataFrame()
+    sma_price = 0.0
     sma_exit = False
     exit_price = entry_price
     if not row.empty:
         exit_price = float(row.iloc[0]["close"])
-        sma_exit = exit_price > float(row.iloc[0]["sma"])
+        sma_price = float(row.iloc[0]["sma"])
+        sma_exit = exit_price > sma_price
     elif close_series is not None and not close_series.empty:
         exit_price = float(close_series.iloc[-1])
+        sma_price = float(close_series.rolling(cfg.sma_exit_period).mean().iloc[-1])
 
     hold_exit = days_held >= cfg.max_hold_days
     exit_hit = hold_exit or sma_exit
@@ -856,20 +919,38 @@ def handle_active_trade(
 
     print(
         f"[EXIT_CHECK] {sym} entry_date={entry_date_str} "
-        f"days_held={days_held} max_hold_days={cfg.max_hold_days} exit_hit={exit_hit}"
+        f"days_held={days_held} max_hold_days={cfg.max_hold_days} exit_hit={exit_hit} sma={sma_price:.2f}"
     )
     if exit_hit:
+        today_ist = datetime.now(IST).strftime("%Y-%m-%d")
+        if not cfg.dry_run:
+            open_sell = client.find_open_order(sec_id, "SELL")
+            if open_sell is not None:
+                open_id = _extract_order_id(open_sell)
+                print(f"[SKIP_SELL] Open SELL order already exists for {sym} (order_id={open_id}).")
+                save_state(state)
+                return False
+
+        use_limit = sma_price > 0 and is_first_morning_run(cfg, state)
+        order_type = "LIMIT" if use_limit else "MARKET"
+        limit_price = round_to_tick(sma_price) if use_limit else 0.0
+
+        if use_limit and not cfg.dry_run:
+            state["limit_sell_attempt_date"] = today_ist
+            save_state(state)
+
         order_resp = client.place_cnc_order(
             sec_id,
             "SELL",
             qty,
             cfg.dry_run,
+            order_type=order_type,
+            limit_price=limit_price,
             wait_until_filled=not cfg.dry_run,
             timeout_s=cfg.order_fill_timeout_s,
             poll_s=cfg.order_fill_poll_s,
         )
-        actual_exit_price = _extract_fill_price(order_resp.get("fill_info", {}), exit_price)
-        today_ist = datetime.now(IST).strftime("%Y-%m-%d")
+        actual_exit_price = _extract_fill_price(order_resp.get("fill_info", {}), limit_price or exit_price)
         if not cfg.dry_run:
             close_trade_log(
                 trade_id=trade.get("trade_id"),
@@ -925,6 +1006,10 @@ def handle_entries(
             continue
 
         if not cfg.dry_run:
+            if client.find_open_order(sec_id, "BUY") is not None:
+                print(f"[SKIP_BUY] Open BUY order already exists for {sym} (sec_id={sec_id}).")
+                continue
+
             held = client.has_open_position_or_holding(
                 security_id=sec_id,
                 symbol=sym,
@@ -948,6 +1033,8 @@ def handle_entries(
             "BUY",
             qty,
             cfg.dry_run,
+            order_type="MARKET",
+            limit_price=0.0,
             wait_until_filled=not cfg.dry_run,
             timeout_s=cfg.order_fill_timeout_s,
             poll_s=cfg.order_fill_poll_s,
@@ -989,6 +1076,7 @@ def main() -> None:
     print(
         f"[CONFIG] source={CONFIG_PATH} (exists={CONFIG_PATH.exists()}) "
         f"DRY_RUN={cfg.dry_run}, RUN_TIME_IST={cfg.run_time_ist}+/-{cfg.run_window_minutes:.0f}m, "
+        f"FIRST_RUN_LIMIT_CUTOFF_IST={cfg.first_run_limit_cutoff_ist}, "
         f"DROP_TODAY_BAR={cfg.drop_incomplete_today_bar}, CAPITAL={cfg.capital}, "
         f"MAX_HOLD_DAYS={cfg.max_hold_days}, TEST_QTY={cfg.test_qty}, "
         f"EMA={cfg.ema_period}, SMA_EXIT={cfg.sma_exit_period}, "
