@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import os
@@ -88,6 +89,34 @@ class StrategyConfig:
     order_fill_poll_s: float
     block_on_inventory_api_error: bool
     first_run_limit_cutoff_ist: str
+
+
+def parse_cli_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Nifty 250 RSI2 Dhan Bot")
+    parser.add_argument(
+        "--close-trade",
+        action="store_true",
+        help="Manually close active_trade immediately (bypasses SMA/MAX_HOLD_DAYS checks).",
+    )
+    parser.add_argument(
+        "--sell-type",
+        choices=("MARKET", "LIMIT"),
+        default="MARKET",
+        help="Order type for manual close (default: MARKET).",
+    )
+    parser.add_argument(
+        "--limit-price",
+        type=float,
+        default=0.0,
+        help="Limit price when --sell-type LIMIT (rounded to ₹0.05 tick).",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Skip interactive y/N confirmation (useful for CI/workflow_dispatch).",
+    )
+    args, _ = parser.parse_known_args()
+    return args
 
 
 def parse_bool(value: str | None, default: bool = False) -> bool:
@@ -1003,6 +1032,78 @@ def _finalize_exit_state(
     save_state(state)
 
 
+def manual_close_active_trade(
+    client: DhanClient,
+    cfg: StrategyConfig,
+    state: dict[str, Any],
+    trade: dict[str, Any],
+    sec_map: dict[str, str],
+    order_type: str = "MARKET",
+    limit_price: float = 0.0,
+    skip_confirm: bool = False,
+) -> bool:
+    sym = str(trade["symbol"]).strip().upper()
+    sec_id = str(trade.get("security_id") or sec_map.get(sym, "")).strip()
+    qty = int(trade.get("qty", 0))
+    entry_date_str = str(trade.get("entry_date", ""))
+    entry_price = float(trade.get("entry_price", 0.0) or 0.0)
+    today_ist = datetime.now(IST).strftime("%Y-%m-%d")
+
+    order_type = order_type.strip().upper()
+    rounded_limit = round_to_tick(limit_price) if order_type == "LIMIT" else 0.0
+    if order_type == "LIMIT" and rounded_limit <= 0:
+        raise ValueError("Provide a positive --limit-price for --sell-type LIMIT.")
+
+    if not skip_confirm and os.isatty(0):
+        price_note = f" @ {rounded_limit:.2f}" if order_type == "LIMIT" else ""
+        ans = input(
+            f"Close {sym} (qty={qty}, entry={entry_price:.2f}) via {order_type}{price_note}? [y/N]: "
+        ).strip().lower()
+        if ans not in {"y", "yes"}:
+            print("[MANUAL_EXIT] Cancelled by user.")
+            return False
+
+    if not cfg.dry_run:
+        amo_id = str(state.get("amo_order_id") or "").strip()
+        if amo_id:
+            client.cancel_order(amo_id)
+        open_sell = client.find_open_order(sec_id, "SELL")
+        if open_sell is not None:
+            open_id = _extract_order_id(open_sell)
+            if open_id and open_id != amo_id:
+                client.cancel_order(open_id)
+
+    order_resp = client.place_cnc_order(
+        sec_id,
+        "SELL",
+        qty,
+        cfg.dry_run,
+        order_type=order_type,
+        limit_price=rounded_limit,
+        after_market_order=False,
+        wait_until_filled=not cfg.dry_run,
+        timeout_s=cfg.order_fill_timeout_s,
+        poll_s=cfg.order_fill_poll_s,
+    )
+
+    fallback_price = rounded_limit if order_type == "LIMIT" else entry_price
+    actual_exit_price = _extract_fill_price(order_resp.get("fill_info", {}), fallback_price)
+
+    if not cfg.dry_run:
+        _finalize_exit_state(
+            state=state,
+            trade=trade,
+            sym=sym,
+            qty=qty,
+            entry_date_str=entry_date_str,
+            entry_price=entry_price,
+            exit_price=actual_exit_price,
+            exit_reason="MANUAL_EXIT",
+            today_ist=today_ist,
+        )
+    return True
+
+
 def handle_active_trade(
     client: DhanClient,
     cfg: StrategyConfig,
@@ -1058,7 +1159,6 @@ def handle_active_trade(
 
     today_ist = datetime.now(IST).strftime("%Y-%m-%d")
 
-    # 1. Check if a previously queued AMO order already filled or is still open.
     amo_id = str(state.get("amo_order_id") or "").strip()
     if amo_id and not cfg.dry_run and not amo_mode:
         try:
@@ -1083,7 +1183,6 @@ def handle_active_trade(
         except Exception as exc:
             print(f"[AMO_CHECK_WARN] order_id={amo_id} error={exc}")
 
-    # 2. Prevent duplicate SELL orders.
     if not cfg.dry_run:
         open_sell = client.find_open_order(sec_id, "SELL")
         if open_sell is not None:
@@ -1092,7 +1191,6 @@ def handle_active_trade(
             save_state(state)
             return False
 
-    # 3. Pre-market AMO run: queue LIMIT sell at SMA(5) for market open.
     if amo_mode:
         if state.get("limit_sell_attempt_date") == today_ist:
             print(f"[AMO_SKIP] Already attempted LIMIT sell today ({today_ist}).")
@@ -1122,7 +1220,6 @@ def handle_active_trade(
         save_state(state)
         return False
 
-    # 4. Market-hours runs: first-run LIMIT at SMA(5), or MARKET ONLY on Day 5+.
     first_run_ok = is_first_morning_run(cfg, state)
     if sma_price > 0 and first_run_ok:
         order_type = "LIMIT"
@@ -1261,8 +1358,11 @@ def handle_entries(
 
 
 def main() -> None:
+    args = parse_cli_args()
+    force_close = args.close_trade or parse_bool(os.getenv("FORCE_CLOSE_TRADE"), default=False)
+
     cfg = load_config()
-    if not passes_schedule_gate(cfg):
+    if not force_close and not passes_schedule_gate(cfg):
         return
 
     proxy_url = os.getenv("PROXY_URL", "").strip()
@@ -1278,6 +1378,28 @@ def main() -> None:
         proxy_url=proxy_url,
     )
 
+    state = load_state()
+    trade = state.get("active_trade")
+    sec_map = load_security_map()
+
+    if force_close:
+        if not trade:
+            print("[MANUAL_EXIT] No active_trade in active_trade_state.json.")
+            return
+        client.verify_egress_ip()
+        client.verify_auth()
+        manual_close_active_trade(
+            client=client,
+            cfg=cfg,
+            state=state,
+            trade=trade,
+            sec_map=sec_map,
+            order_type=args.sell_type,
+            limit_price=args.limit_price,
+            skip_confirm=args.yes,
+        )
+        return
+
     amo_mode = is_premarket_amo_window(cfg)
     print(
         f"[CONFIG] source={CONFIG_PATH} (exists={CONFIG_PATH.exists()}) "
@@ -1292,12 +1414,9 @@ def main() -> None:
     client.verify_auth()
 
     symbols = load_symbols()
-    sec_map = load_security_map()
     print(f"[SCAN] Loaded {len(symbols)} symbols, mapped {len(sec_map)} NSE equity IDs.")
 
     df, close_series_map = fetch_indicators(symbols, cfg)
-    state = load_state()
-    trade = state.get("active_trade")
 
     if trade:
         sold = handle_active_trade(
