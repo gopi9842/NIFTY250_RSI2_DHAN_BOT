@@ -296,14 +296,22 @@ def passes_schedule_gate(cfg: StrategyConfig) -> bool:
 
 
 def resolve_dhan_access_token(client_id: str, proxy_url: str) -> str:
-    """Mint a fresh Dhan access token via PIN + TOTP when configured; fall back to env token."""
+    """Mint a fresh Dhan access token strictly via PIN + TOTP (no static token fallback)."""
     pin = os.getenv("DHAN_PIN", "").strip()
     totp_secret = os.getenv("DHAN_TOTP_SECRET", "").strip().replace(" ", "")
 
-    if client_id and pin and totp_secret:
-        proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    if not (client_id and pin and totp_secret):
+        raise RuntimeError(
+            "TOTP-only auth requires DHAN_CLIENT_ID, DHAN_PIN, and DHAN_TOTP_SECRET."
+        )
+
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    totp = pyotp.TOTP(totp_secret)
+    last_error = ""
+
+    for attempt in range(1, 4):
         try:
-            totp_code = pyotp.TOTP(totp_secret).now()
+            totp_code = totp.now()
             resp = requests.post(
                 "https://auth.dhan.co/app/generateAccessToken",
                 params={
@@ -318,23 +326,35 @@ def resolve_dhan_access_token(client_id: str, proxy_url: str) -> str:
                 data = resp.json()
                 token = (
                     data.get("accessToken")
-                    or (data.get("data", {}) if isinstance(data.get("data"), dict) else {}).get(
-                        "accessToken"
-                    )
-                    or ""
+                    if isinstance(data, dict)
+                    else ""
+                ) or (
+                    data.get("data", {}).get("accessToken")
+                    if isinstance(data, dict) and isinstance(data.get("data"), dict)
+                    else ""
                 )
                 if token:
-                    print("[AUTH] Generated fresh Dhan access token via PIN + TOTP.")
+                    print(
+                        f"[AUTH] Generated fresh Dhan access token via PIN + TOTP "
+                        f"(attempt {attempt})."
+                    )
                     return str(token).strip()
-            print(f"[AUTH] TOTP login failed: status={resp.status_code} body={resp.text[:200]}")
+                last_error = f"status={resp.status_code} body={resp.text[:200]}"
+            else:
+                last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            print(f"[AUTH] TOTP attempt {attempt} failed: {last_error}")
         except Exception as exc:
-            print(f"[AUTH] TOTP login error: {exc}; checking fallback token.")
+            last_error = str(exc)
+            print(f"[AUTH] TOTP attempt {attempt} error: {exc}")
 
-    fallback = os.getenv("DHAN_ACCESS_TOKEN", "").strip()
-    if fallback:
-        print("[AUTH] Using fallback DHAN_ACCESS_TOKEN from env/secret.")
-        return fallback
-    return ""
+        if attempt < 3:
+            sleep_s = max(2.0, 31.0 - (time.time() % 30.0))
+            print(f"[AUTH] Retrying TOTP login in {sleep_s:.1f}s...")
+            time.sleep(sleep_s)
+
+    raise RuntimeError(
+        f"Failed to generate Dhan access token via TOTP after 3 attempts: {last_error}"
+    )
 
 
 def _extract_order_id(order_resp: dict[str, Any]) -> str:
@@ -400,21 +420,16 @@ class DhanClient:
         return ip
 
     def verify_auth(self) -> None:
-        if not self.access_token:
-            print("[AUTH] No Dhan access token available; skipping read-only check.")
-            return
-        try:
-            resp = requests.get(
-                f"{DHAN_BASE}/fundlimit",
-                headers=self.headers(),
-                proxies=self.proxies,
-                timeout=20,
-            )
-            print(f"[AUTH] Dhan /fundlimit status: {resp.status_code}")
-            if resp.status_code >= 400:
-                print(f"[AUTH] Response body: {resp.text[:300]}")
-        except Exception as exc:
-            print(f"[AUTH] Read-only check error: {exc}")
+        resp = requests.get(
+            f"{DHAN_BASE}/fundlimit",
+            headers=self.headers(),
+            proxies=self.proxies,
+            timeout=20,
+        )
+        print(f"[AUTH] Dhan /fundlimit status: {resp.status_code}")
+        if resp.status_code >= 400:
+            print(f"[AUTH] Response body: {resp.text[:300]}")
+            resp.raise_for_status()
 
     @staticmethod
     def _extract_security_id(row: dict[str, Any]) -> str:
@@ -558,11 +573,16 @@ class DhanClient:
             )
             resp.raise_for_status()
         data = resp.json()
-        return (
-            data.get("data")
-            if isinstance(data, dict) and isinstance(data.get("data"), dict)
-            else data
-        )
+        if isinstance(data, list):
+            return data[0] if data and isinstance(data[0], dict) else {}
+        if isinstance(data, dict):
+            inner = data.get("data")
+            if isinstance(inner, list):
+                return inner[0] if inner and isinstance(inner[0], dict) else {}
+            if isinstance(inner, dict):
+                return inner
+            return data
+        return {}
 
     def wait_for_fill(
         self,
