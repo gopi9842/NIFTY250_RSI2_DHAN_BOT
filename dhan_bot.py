@@ -922,6 +922,40 @@ def elapsed_trading_days(
     )
 
 
+def compute_day1_sma5_target(
+    close_series: pd.Series | None,
+    entry_date_str: str,
+    sma_period: int,
+    fallback_sma: float,
+) -> float:
+    """Return the SMA(5) from the first trading day after entry_date (Day 1)."""
+    if close_series is not None and not close_series.empty:
+        sma_series = close_series.rolling(sma_period).mean().dropna()
+        if not sma_series.empty:
+            try:
+                entry_dt = date.fromisoformat(entry_date_str)
+                idx = pd.DatetimeIndex(sma_series.index)
+                idx_dates = [
+                    d.tz_convert(IST).date() if d.tz is not None else d.date()
+                    for d in idx
+                ]
+                after_entry = [
+                    val for d, val in zip(idx_dates, sma_series.tolist()) if d > entry_dt
+                ]
+                if after_entry:
+                    return round_to_tick(float(after_entry[0]))
+
+                on_or_before = [
+                    val for d, val in zip(idx_dates, sma_series.tolist()) if d <= entry_dt
+                ]
+                if on_or_before:
+                    return round_to_tick(float(on_or_before[-1]))
+            except ValueError:
+                pass
+
+    return round_to_tick(fallback_sma) if fallback_sma > 0 else 0.0
+
+
 def load_trade_log() -> list[dict[str, str]]:
     if not TRADE_LOG_PATH.exists():
         return []
@@ -1139,30 +1173,6 @@ def manual_close_active_trade(
     return True
 
 
-def _get_or_lock_fixed_day1_target(
-    trade: dict[str, Any],
-    exit_price: float,
-    sma_price: float,
-    hold_exit: bool,
-) -> float:
-    """Lock Fixed Day-1 SMA(5) target once and reuse it until the trade closes."""
-    stored = trade.get("fixed_sma5_target")
-    if stored is not None:
-        try:
-            parsed = float(stored)
-            if parsed > 0:
-                return round_to_tick(parsed)
-        except (TypeError, ValueError):
-            pass
-
-    if sma_price > 0 and (exit_price > sma_price or hold_exit):
-        locked = round_to_tick(sma_price)
-        trade["fixed_sma5_target"] = locked
-        return locked
-
-    return round_to_tick(sma_price) if sma_price > 0 else 0.0
-
-
 def handle_active_trade(
     client: DhanClient,
     cfg: StrategyConfig,
@@ -1197,9 +1207,21 @@ def handle_active_trade(
         sma_price = float(close_series.rolling(cfg.sma_exit_period).mean().iloc[-1])
         sma_exit = exit_price > sma_price
 
+    stored_target = trade.get("fixed_sma5_target")
+    if stored_target is not None and float(stored_target) > 0:
+        locked_target = round_to_tick(float(stored_target))
+    else:
+        locked_target = compute_day1_sma5_target(
+            close_series=close_series,
+            entry_date_str=entry_date_str,
+            sma_period=cfg.sma_exit_period,
+            fallback_sma=sma_price,
+        )
+        if locked_target > 0:
+            trade["fixed_sma5_target"] = locked_target
+
     hold_exit = days_held >= cfg.max_hold_days
     exit_hit = hold_exit or sma_exit
-    locked_target = _get_or_lock_fixed_day1_target(trade, exit_price, sma_price, hold_exit)
     exit_reason = (
         "BOTH"
         if (hold_exit and sma_exit)
