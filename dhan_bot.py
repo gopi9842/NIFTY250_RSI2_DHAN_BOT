@@ -77,6 +77,7 @@ class StrategyConfig:
     max_hold_days: int
     test_qty: int
     ema_period: int
+    ema_slope_lookback: int
     sma_exit_period: int
     rsi_period: int
     rsi_buy_threshold: float
@@ -175,6 +176,7 @@ def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
         "MAX_HOLD_DAYS",
         "TEST_QTY",
         "EMA_PERIOD",
+        "EMA_SLOPE_LOOKBACK",
         "SMA_EXIT_PERIOD",
         "RSI_PERIOD",
         "RSI_BUY_THRESHOLD",
@@ -209,6 +211,7 @@ def load_config(path: Path = CONFIG_PATH) -> StrategyConfig:
         max_hold_days=int(raw.get("MAX_HOLD_DAYS", "5")),
         test_qty=int(raw.get("TEST_QTY", "1")),
         ema_period=int(raw.get("EMA_PERIOD", "200")),
+        ema_slope_lookback=int(raw.get("EMA_SLOPE_LOOKBACK", "20")),
         sma_exit_period=int(raw.get("SMA_EXIT_PERIOD", "5")),
         rsi_period=int(raw.get("RSI_PERIOD", "2")),
         rsi_buy_threshold=float(raw.get("RSI_BUY_THRESHOLD", "10")),
@@ -841,7 +844,12 @@ def fetch_indicators(
         progress=False,
     )
     today_ist = datetime.now(IST).date()
-    min_bars = max(cfg.ema_period + 5, cfg.sma_exit_period + 2, cfg.rsi_period + 3)
+    slope_lb = max(1, cfg.ema_slope_lookback)
+    min_bars = max(
+        cfg.ema_period + slope_lb + 2,
+        cfg.sma_exit_period + 2,
+        cfg.rsi_period + 3,
+    )
 
     rows: list[dict[str, Any]] = []
     close_series_map: dict[str, pd.Series] = {}
@@ -871,11 +879,18 @@ def fetch_indicators(
         if len(close) < min_bars:
             continue
 
+        ema_series = close.ewm(span=cfg.ema_period, adjust=False).mean()
+        ema_now = float(ema_series.iloc[-1])
+        ema_prev = float(ema_series.iloc[-1 - slope_lb])
+        ema_slope_ok = bool(pd.notna(ema_now) and pd.notna(ema_prev) and (ema_now > ema_prev))
+
         rows.append(
             {
                 "symbol": sym,
                 "close": float(close.iloc[-1]),
-                "ema": float(close.ewm(span=cfg.ema_period, adjust=False).mean().iloc[-1]),
+                "ema": ema_now,
+                "ema_prev": ema_prev,
+                "ema_slope_ok": ema_slope_ok,
                 "sma": float(close.rolling(cfg.sma_exit_period).mean().iloc[-1]),
                 "rsi": float(compute_rsi(close, cfg.rsi_period).iloc[-1]),
             }
@@ -1124,6 +1139,30 @@ def manual_close_active_trade(
     return True
 
 
+def _get_or_lock_fixed_day1_target(
+    trade: dict[str, Any],
+    exit_price: float,
+    sma_price: float,
+    hold_exit: bool,
+) -> float:
+    """Lock Fixed Day-1 SMA(5) target once and reuse it until the trade closes."""
+    stored = trade.get("fixed_sma5_target")
+    if stored is not None:
+        try:
+            parsed = float(stored)
+            if parsed > 0:
+                return round_to_tick(parsed)
+        except (TypeError, ValueError):
+            pass
+
+    if sma_price > 0 and (exit_price > sma_price or hold_exit):
+        locked = round_to_tick(sma_price)
+        trade["fixed_sma5_target"] = locked
+        return locked
+
+    return round_to_tick(sma_price) if sma_price > 0 else 0.0
+
+
 def handle_active_trade(
     client: DhanClient,
     cfg: StrategyConfig,
@@ -1156,13 +1195,15 @@ def handle_active_trade(
     elif close_series is not None and not close_series.empty:
         exit_price = float(close_series.iloc[-1])
         sma_price = float(close_series.rolling(cfg.sma_exit_period).mean().iloc[-1])
+        sma_exit = exit_price > sma_price
 
     hold_exit = days_held >= cfg.max_hold_days
     exit_hit = hold_exit or sma_exit
+    locked_target = _get_or_lock_fixed_day1_target(trade, exit_price, sma_price, hold_exit)
     exit_reason = (
         "BOTH"
         if (hold_exit and sma_exit)
-        else "SMA_EXIT"
+        else "FIXED_SMA5_TARGET"
         if sma_exit
         else "MAX_HOLD_DAYS"
         if hold_exit
@@ -1171,7 +1212,8 @@ def handle_active_trade(
 
     print(
         f"[EXIT_CHECK] {sym} entry_date={entry_date_str} days_held={days_held} "
-        f"max_hold_days={cfg.max_hold_days} exit_hit={exit_hit} sma={sma_price:.2f} amo_mode={amo_mode}"
+        f"max_hold_days={cfg.max_hold_days} exit_hit={exit_hit} "
+        f"sma_now={sma_price:.2f} fixed_day1_target={locked_target:.2f} amo_mode={amo_mode}"
     )
     if not exit_hit:
         save_state(state)
@@ -1187,7 +1229,7 @@ def handle_active_trade(
             filled_qty = int(amo_status.get("filledQty") or amo_status.get("tradedQty") or 0)
             print(f"[AMO_STATUS] order_id={amo_id} status={st} filled={filled_qty}/{qty}")
             if st == "TRADED" or (qty > 0 and filled_qty >= qty):
-                actual_exit = _extract_fill_price(amo_status, exit_price)
+                actual_exit = _extract_fill_price(amo_status, locked_target or exit_price)
                 _finalize_exit_state(
                     state, trade, sym, qty, entry_date_str, entry_price, actual_exit, exit_reason, today_ist
                 )
@@ -1197,7 +1239,10 @@ def handle_active_trade(
                     print(f"[AMO_FALLBACK] Day {days_held} reached; cancelling AMO {amo_id} for MARKET exit.")
                     client.cancel_order(amo_id)
                 else:
-                    print(f"[AMO_PENDING] Keeping LIMIT AMO {amo_id} open (days_held={days_held} < {cfg.max_hold_days}).")
+                    print(
+                        f"[AMO_PENDING] Keeping FIXED_DAY1 LIMIT AMO {amo_id} "
+                        f"@ {locked_target:.2f} open (days_held={days_held} < {cfg.max_hold_days})."
+                    )
                     save_state(state)
                     return False
         except Exception as exc:
@@ -1216,19 +1261,18 @@ def handle_active_trade(
             print(f"[AMO_SKIP] Already attempted LIMIT sell today ({today_ist}).")
             save_state(state)
             return False
-        if sma_price <= 0:
-            print(f"[AMO_SKIP] Invalid SMA(5)={sma_price:.2f}; skipping AMO.")
+        if locked_target <= 0:
+            print(f"[AMO_SKIP] Invalid fixed Day-1 SMA target={locked_target:.2f}; skipping AMO.")
             save_state(state)
             return False
 
-        limit_price = round_to_tick(sma_price)
         order_resp = client.place_cnc_order(
             sec_id,
             "SELL",
             qty,
             cfg.dry_run,
             order_type="LIMIT",
-            limit_price=limit_price,
+            limit_price=locked_target,
             after_market_order=True,
             amo_time=cfg.amo_time,
             wait_until_filled=False,
@@ -1241,15 +1285,15 @@ def handle_active_trade(
         return False
 
     first_run_ok = is_first_morning_run(cfg, state)
-    if sma_price > 0 and first_run_ok:
+    if locked_target > 0 and first_run_ok:
         order_type = "LIMIT"
-        limit_price = round_to_tick(sma_price)
+        limit_price = locked_target
     elif hold_exit:
         order_type = "MARKET"
         limit_price = 0.0
     else:
         print(
-            f"[HOLD] {sym} SMA_EXIT triggered, but days_held={days_held} < {cfg.max_hold_days} "
+            f"[HOLD] {sym} FIXED_SMA5_TARGET triggered, but days_held={days_held} < {cfg.max_hold_days} "
             f"and first-run LIMIT window is closed; skipping MARKET sell."
         )
         save_state(state)
@@ -1310,11 +1354,23 @@ def handle_entries(
         return
 
     excluded = {s.strip().upper() for s in (excluded_symbols or set()) if s}
-    candidates = df[(df["close"] > df["ema"]) & (df["rsi"] < cfg.rsi_buy_threshold)].copy()
+    slope_mask = (
+        df["ema_slope_ok"].fillna(False).astype(bool)
+        if "ema_slope_ok" in df.columns
+        else pd.Series(True, index=df.index)
+    )
+    candidates = df[
+        (df["close"] > df["ema"])
+        & slope_mask
+        & (df["rsi"] < cfg.rsi_buy_threshold)
+    ].copy()
     if excluded:
         candidates = candidates[~candidates["symbol"].str.upper().isin(excluded)]
     candidates = candidates.sort_values("rsi")
-    print(f"[SCAN] Candidates found: {len(candidates)} (excluded={sorted(excluded)})")
+    print(
+        f"[SCAN] Candidates found: {len(candidates)} "
+        f"(ema_slope_lookback={cfg.ema_slope_lookback}, excluded={sorted(excluded)})"
+    )
 
     for _, row in candidates.iterrows():
         sym = str(row["symbol"]).strip().upper()
@@ -1345,7 +1401,8 @@ def handle_entries(
 
         print(
             f"[SIGNAL] BUY {sym} (sec_id={sec_id}) close={signal_price:.2f} "
-            f"ema{cfg.ema_period}={row['ema']:.2f} rsi{cfg.rsi_period}={row['rsi']:.2f} qty={qty}"
+            f"ema{cfg.ema_period}={row['ema']:.2f} (prev{cfg.ema_slope_lookback}={row['ema_prev']:.2f}) "
+            f"rsi{cfg.rsi_period}={row['rsi']:.2f} qty={qty}"
         )
         order_resp = client.place_cnc_order(
             sec_id,
@@ -1369,6 +1426,7 @@ def handle_entries(
                 "entry_price": actual_entry_price,
                 "entry_date": entry_date_ist,
                 "days_held": 0,
+                "fixed_sma5_target": None,
             }
             save_state(state)
             append_open_trade_log(
@@ -1424,6 +1482,7 @@ def main() -> None:
     print(
         f"[CONFIG] source={CONFIG_PATH} (exists={CONFIG_PATH.exists()}) "
         f"DRY_RUN={cfg.dry_run}, AMO_MODE={amo_mode}, "
+        f"EMA_SLOPE_LOOKBACK={cfg.ema_slope_lookback}, "
         f"AMO_WINDOW={cfg.amo_window_start_ist}-{cfg.amo_window_end_ist}({cfg.amo_time}), "
         f"FIRST_RUN_LIMIT_CUTOFF_IST={cfg.first_run_limit_cutoff_ist}, "
         f"MAX_HOLD_DAYS={cfg.max_hold_days}, TEST_QTY={cfg.test_qty}, "
