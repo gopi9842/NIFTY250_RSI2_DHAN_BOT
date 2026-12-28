@@ -1,5 +1,14 @@
 {
-  "active_trade": null,
+  "active_trade": {
+    "trade_id": "trd-INDIGO-1798433955",
+    "symbol": "INDIGO",
+    "security_id": "11195",
+    "qty": 9,
+    "entry_price": 5313.5,
+    "entry_date": "2026-12-28",
+    "days_held": 0,
+    "fixed_sma5_target": null
+  },
   "last_sold_symbol": "ADANIPORTS",
   "last_sold_date": "2026-12-28",
   "limit_sell_attempt_date": null,
