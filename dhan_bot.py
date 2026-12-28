@@ -58,8 +58,8 @@ OPEN_ORDER_STATUSES = {
     "TRANSIT",
     "OPEN",
     "PART_TRADED",
-    "AFTER_MARKET_ORDER_REQ_RECEIVED",
 }
+AMO_OPEN_STATUSES = OPEN_ORDER_STATUSES | {"AFTER_MARKET_ORDER_REQ_RECEIVED"}
 
 
 @dataclass(frozen=True)
@@ -110,6 +110,11 @@ def parse_cli_args() -> argparse.Namespace:
         type=float,
         default=0.0,
         help="Limit price when --sell-type LIMIT (rounded to ₹0.05 tick).",
+    )
+    parser.add_argument(
+        "--amo",
+        action="store_true",
+        help="Place manual close as an After Market Order (AMO).",
     )
     parser.add_argument(
         "--yes",
@@ -328,9 +333,7 @@ def resolve_dhan_access_token(client_id: str, proxy_url: str) -> str:
             if resp.ok:
                 data = resp.json()
                 token = (
-                    data.get("accessToken")
-                    if isinstance(data, dict)
-                    else ""
+                    data.get("accessToken") if isinstance(data, dict) else ""
                 ) or (
                     data.get("data", {}).get("accessToken")
                     if isinstance(data, dict) and isinstance(data.get("data"), dict)
@@ -482,7 +485,7 @@ class DhanClient:
             sec_id = self._extract_security_id(row)
             txn_type = str(row.get("transactionType") or "").strip().upper()
             status = str(row.get("orderStatus") or "").strip().upper()
-            if sec_id == target_sec and txn_type == target_side and status in OPEN_ORDER_STATUSES:
+            if sec_id == target_sec and txn_type == target_side and status in AMO_OPEN_STATUSES:
                 return row
         return None
 
@@ -708,6 +711,43 @@ class DhanClient:
             )
             result["fill_info"] = fill_info
         return result
+
+
+def find_latest_amo_sell_order(
+    client: DhanClient,
+    security_id: str,
+    symbol: str,
+    tracked_order_id: str = "",
+) -> dict[str, Any] | None:
+    rows = client._fetch_rows("orders")
+    if not rows:
+        return None
+
+    target_sec = str(security_id or "").strip()
+    target_sym = str(symbol or "").strip().upper()
+    tracked_id = str(tracked_order_id or "").strip()
+
+    matches: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        side = str(row.get("transactionType") or "").strip().upper()
+        if side != "SELL":
+            continue
+        oid = _extract_order_id(row)
+        r_sec = DhanClient._extract_security_id(row)
+        r_sym = DhanClient._extract_symbol(row)
+        is_amo = bool(row.get("afterMarketOrder")) or (
+            str(row.get("orderStatus") or "").strip().upper()
+            == "AFTER_MARKET_ORDER_REQ_RECEIVED"
+        )
+        same_instrument = (target_sec and r_sec == target_sec) or (
+            target_sym and r_sym == target_sym
+        )
+        if (tracked_id and oid == tracked_id) or (same_instrument and is_amo):
+            matches.append(row)
+
+    return matches[-1] if matches else None
 
 
 def load_symbols() -> list[str]:
@@ -1057,6 +1097,9 @@ def load_state() -> dict[str, Any]:
         "limit_sell_attempt_date": None,
         "amo_order_id": None,
         "amo_order_date": None,
+        "amo_failed_date": None,
+        "fallback_limit_order_id": None,
+        "fallback_limit_date": None,
     }
     if not STATE_PATH.exists():
         return dict(defaults)
@@ -1096,6 +1139,9 @@ def _finalize_exit_state(
     state["active_trade"] = None
     state["amo_order_id"] = None
     state["amo_order_date"] = None
+    state["amo_failed_date"] = None
+    state["fallback_limit_order_id"] = None
+    state["fallback_limit_date"] = None
     state["last_sold_symbol"] = sym
     state["last_sold_date"] = today_ist
     save_state(state)
@@ -1128,7 +1174,6 @@ def reconcile_active_trade_with_broker(
     entry_price = float(trade.get("entry_price", 0.0) or 0.0)
     entry_date_str = str(trade.get("entry_date", ""))
 
-    # Best-effort fill price lookup from Dhan orders if a SELL was executed today.
     exit_price = entry_price
     order_rows = client._fetch_rows("orders") or []
     for row in reversed(order_rows):
@@ -1170,6 +1215,7 @@ def manual_close_active_trade(
     sec_map: dict[str, str],
     order_type: str = "MARKET",
     limit_price: float = 0.0,
+    after_market_order: bool = False,
     skip_confirm: bool = False,
 ) -> bool:
     sym = str(trade["symbol"]).strip().upper()
@@ -1186,8 +1232,9 @@ def manual_close_active_trade(
 
     if not skip_confirm and os.isatty(0):
         price_note = f" @ {rounded_limit:.2f}" if order_type == "LIMIT" else ""
+        amo_note = " (AMO)" if after_market_order else ""
         ans = input(
-            f"Close {sym} (qty={qty}, entry={entry_price:.2f}) via {order_type}{price_note}? [y/N]: "
+            f"Close {sym} (qty={qty}, entry={entry_price:.2f}) via {order_type}{price_note}{amo_note}? [y/N]: "
         ).strip().lower()
         if ans not in {"y", "yes"}:
             print("[MANUAL_EXIT] Cancelled by user.")
@@ -1210,15 +1257,29 @@ def manual_close_active_trade(
         cfg.dry_run,
         order_type=order_type,
         limit_price=rounded_limit,
-        after_market_order=False,
-        wait_until_filled=not cfg.dry_run,
+        after_market_order=after_market_order,
+        amo_time=cfg.amo_time,
+        wait_until_filled=not cfg.dry_run and not after_market_order and order_type == "MARKET",
         timeout_s=cfg.order_fill_timeout_s,
         poll_s=cfg.order_fill_poll_s,
     )
 
-    fallback_price = rounded_limit if order_type == "LIMIT" else entry_price
-    actual_exit_price = _extract_fill_price(order_resp.get("fill_info", {}), fallback_price)
+    if after_market_order:
+        if not cfg.dry_run:
+            state["amo_order_id"] = _extract_order_id(order_resp)
+            state["amo_order_date"] = today_ist
+            state["amo_failed_date"] = None
+            save_state(state)
+        return True
 
+    if order_type == "LIMIT":
+        if not cfg.dry_run:
+            state["fallback_limit_order_id"] = _extract_order_id(order_resp)
+            state["fallback_limit_date"] = today_ist
+            save_state(state)
+        return False
+
+    actual_exit_price = _extract_fill_price(order_resp.get("fill_info", {}), entry_price)
     if not cfg.dry_run:
         _finalize_exit_state(
             state=state,
@@ -1282,66 +1343,18 @@ def handle_active_trade(
             trade["fixed_sma5_target"] = locked_target
 
     hold_exit = days_held >= cfg.max_hold_days
-    exit_hit = hold_exit or sma_exit
-    exit_reason = (
-        "BOTH"
-        if (hold_exit and sma_exit)
-        else "FIXED_SMA5_TARGET"
-        if sma_exit
-        else "MAX_HOLD_DAYS"
-        if hold_exit
-        else ""
-    )
+    today_ist = datetime.now(IST).strftime("%Y-%m-%d")
 
     print(
         f"[EXIT_CHECK] {sym} entry_date={entry_date_str} days_held={days_held} "
-        f"max_hold_days={cfg.max_hold_days} exit_hit={exit_hit} "
-        f"sma_now={sma_price:.2f} fixed_day1_target={locked_target:.2f} amo_mode={amo_mode}"
+        f"max_hold_days={cfg.max_hold_days} close={exit_price:.2f} sma_now={sma_price:.2f} "
+        f"sma_exit={sma_exit} fixed_day1_target={locked_target:.2f} amo_mode={amo_mode}"
     )
-    if not exit_hit:
-        save_state(state)
-        return False
 
-    today_ist = datetime.now(IST).strftime("%Y-%m-%d")
-
-    amo_id = str(state.get("amo_order_id") or "").strip()
-    if amo_id and not cfg.dry_run and not amo_mode:
-        try:
-            amo_status = client.get_order_status(amo_id)
-            st = str(amo_status.get("orderStatus", "")).strip().upper()
-            filled_qty = int(amo_status.get("filledQty") or amo_status.get("tradedQty") or 0)
-            print(f"[AMO_STATUS] order_id={amo_id} status={st} filled={filled_qty}/{qty}")
-            if st == "TRADED" or (qty > 0 and filled_qty >= qty):
-                actual_exit = _extract_fill_price(amo_status, locked_target or exit_price)
-                _finalize_exit_state(
-                    state, trade, sym, qty, entry_date_str, entry_price, actual_exit, exit_reason, today_ist
-                )
-                return True
-            if st in OPEN_ORDER_STATUSES:
-                if hold_exit:
-                    print(f"[AMO_FALLBACK] Day {days_held} reached; cancelling AMO {amo_id} for MARKET exit.")
-                    client.cancel_order(amo_id)
-                else:
-                    print(
-                        f"[AMO_PENDING] Keeping FIXED_DAY1 LIMIT AMO {amo_id} "
-                        f"@ {locked_target:.2f} open (days_held={days_held} < {cfg.max_hold_days})."
-                    )
-                    save_state(state)
-                    return False
-        except Exception as exc:
-            print(f"[AMO_CHECK_WARN] order_id={amo_id} error={exc}")
-
-    if not cfg.dry_run:
-        open_sell = client.find_open_order(sec_id, "SELL")
-        if open_sell is not None:
-            open_id = _extract_order_id(open_sell)
-            print(f"[SKIP_SELL] Open SELL order already exists for {sym} (order_id={open_id}).")
-            save_state(state)
-            return False
-
+    # 1) Every morning AMO window: queue LIMIT AMO at fixed_sma5_target even if close < SMA5.
     if amo_mode:
-        if state.get("limit_sell_attempt_date") == today_ist:
-            print(f"[AMO_SKIP] Already attempted LIMIT sell today ({today_ist}).")
+        if state.get("amo_order_date") == today_ist and state.get("amo_order_id"):
+            print(f"[AMO_SKIP] AMO already placed today ({state['amo_order_id']}).")
             save_state(state)
             return False
         if locked_target <= 0:
@@ -1364,27 +1377,116 @@ def handle_active_trade(
             state["amo_order_id"] = _extract_order_id(order_resp)
             state["amo_order_date"] = today_ist
             state["limit_sell_attempt_date"] = today_ist
+            state["amo_failed_date"] = None
         save_state(state)
         return False
 
+    # 2) Market runs: check order book for AMO status (TRADED / OPEN / FAILED).
+    amo_id = str(state.get("amo_order_id") or "").strip()
+    amo_failed = state.get("amo_failed_date") == today_ist
+    if not cfg.dry_run:
+        amo_row = find_latest_amo_sell_order(client, sec_id, sym, amo_id)
+        if amo_row is not None:
+            amo_id = _extract_order_id(amo_row) or amo_id
+            st = str(amo_row.get("orderStatus") or "").strip().upper()
+            filled_qty = int(amo_row.get("filledQty") or amo_row.get("tradedQty") or 0)
+            print(f"[AMO_BOOK] order_id={amo_id} status={st} filled={filled_qty}/{qty}")
+
+            if st == "TRADED" or (qty > 0 and filled_qty >= qty):
+                actual_exit = _extract_fill_price(amo_row, locked_target or exit_price)
+                _finalize_exit_state(
+                    state, trade, sym, qty, entry_date_str, entry_price,
+                    actual_exit, "AMO_FIXED_SMA5_TARGET", today_ist,
+                )
+                return True
+            if st in TERMINAL_FAILED_STATUSES:
+                state["amo_failed_date"] = today_ist
+                state["amo_order_id"] = None
+                amo_failed = True
+                print(f"[AMO_FAILED] Order book shows AMO {amo_id} is {st}; fallback enabled.")
+            elif st in AMO_OPEN_STATUSES:
+                state["amo_order_id"] = amo_id
+                if hold_exit:
+                    print(f"[AMO_FALLBACK] MAX_HOLD_DAYS reached; cancelling AMO {amo_id}.")
+                    client.cancel_order(amo_id)
+                    state["amo_order_id"] = None
+                else:
+                    save_state(state)
+                    return False
+
+        # Check if a prior fallback CNC LIMIT order already filled.
+        fb_id = str(state.get("fallback_limit_order_id") or "").strip()
+        if fb_id:
+            try:
+                fb_status = client.get_order_status(fb_id)
+                fb_st = str(fb_status.get("orderStatus") or "").strip().upper()
+                fb_qty = int(fb_status.get("filledQty") or fb_status.get("tradedQty") or 0)
+                if fb_st == "TRADED" or (qty > 0 and fb_qty >= qty):
+                    actual_exit = _extract_fill_price(fb_status, locked_target or exit_price)
+                    _finalize_exit_state(
+                        state, trade, sym, qty, entry_date_str, entry_price,
+                        actual_exit, "FALLBACK_LIMIT_SMA5_TARGET", today_ist,
+                    )
+                    return True
+            except Exception as exc:
+                print(f"[FALLBACK_CHECK_WARN] order_id={fb_id} error={exc}")
+
+    # 3) Do not place duplicate SELL if one is already open on Dhan.
+    if not cfg.dry_run:
+        open_sell = client.find_open_order(sec_id, "SELL")
+        if open_sell is not None:
+            open_id = _extract_order_id(open_sell)
+            print(f"[SKIP_SELL] Open SELL order already exists for {sym} (order_id={open_id}).")
+            save_state(state)
+            return False
+
+    # 4) Consecutive market-run fallback: AMO failed and close > SMA5 -> place CNC LIMIT.
+    if amo_failed and sma_exit and locked_target > 0:
+        if state.get("fallback_limit_date") == today_ist and state.get("fallback_limit_order_id"):
+            print(f"[FALLBACK_SKIP] CNC LIMIT already placed today ({state['fallback_limit_order_id']}).")
+            save_state(state)
+            return False
+        print(f"[FALLBACK_LIMIT] AMO failed + close>SMA5; placing CNC LIMIT SELL @ {locked_target:.2f}.")
+        order_resp = client.place_cnc_order(
+            sec_id,
+            "SELL",
+            qty,
+            cfg.dry_run,
+            order_type="LIMIT",
+            limit_price=locked_target,
+            after_market_order=False,
+            wait_until_filled=False,
+        )
+        if not cfg.dry_run:
+            state["fallback_limit_order_id"] = _extract_order_id(order_resp)
+            state["fallback_limit_date"] = today_ist
+        save_state(state)
+        return False
+
+    # 5) Standard MAX_HOLD_DAYS / first-run exit handling.
+    exit_hit = hold_exit or sma_exit
+    if not exit_hit:
+        save_state(state)
+        return False
+
+    exit_reason = (
+        "BOTH"
+        if (hold_exit and sma_exit)
+        else "FIXED_SMA5_TARGET"
+        if sma_exit
+        else "MAX_HOLD_DAYS"
+    )
     first_run_ok = is_first_morning_run(cfg, state)
     if locked_target > 0 and first_run_ok:
-        order_type = "LIMIT"
-        limit_price = locked_target
+        order_type, limit_price = "LIMIT", locked_target
     elif hold_exit:
-        order_type = "MARKET"
-        limit_price = 0.0
+        order_type, limit_price = "MARKET", 0.0
     else:
-        print(
-            f"[HOLD] {sym} FIXED_SMA5_TARGET triggered, but days_held={days_held} < {cfg.max_hold_days} "
-            f"and first-run LIMIT window is closed; skipping MARKET sell."
-        )
         save_state(state)
         return False
 
     if order_type == "LIMIT" and not cfg.dry_run:
         state["limit_sell_attempt_date"] = today_ist
-        save_state(state)
 
     order_resp = client.place_cnc_order(
         sec_id,
@@ -1394,26 +1496,24 @@ def handle_active_trade(
         order_type=order_type,
         limit_price=limit_price,
         after_market_order=False,
-        wait_until_filled=not cfg.dry_run,
+        wait_until_filled=not cfg.dry_run and order_type == "MARKET",
         timeout_s=cfg.order_fill_timeout_s,
         poll_s=cfg.order_fill_poll_s,
     )
-    actual_exit_price = _extract_fill_price(
-        order_resp.get("fill_info", {}), limit_price or exit_price
-    )
-    if not cfg.dry_run:
+    if order_type == "MARKET" and not cfg.dry_run:
+        actual_exit_price = _extract_fill_price(order_resp.get("fill_info", {}), exit_price)
         _finalize_exit_state(
-            state,
-            trade,
-            sym,
-            qty,
-            entry_date_str,
-            entry_price,
-            actual_exit_price,
-            exit_reason,
-            today_ist,
+            state, trade, sym, qty, entry_date_str, entry_price,
+            actual_exit_price, exit_reason, today_ist,
         )
-    return True
+        return True
+
+    if order_type == "LIMIT" and not cfg.dry_run:
+        state["fallback_limit_order_id"] = _extract_order_id(order_resp)
+        state["fallback_limit_date"] = today_ist
+
+    save_state(state)
+    return False
 
 
 def handle_entries(
@@ -1557,6 +1657,7 @@ def main() -> None:
             sec_map=sec_map,
             order_type=args.sell_type,
             limit_price=args.limit_price,
+            after_market_order=args.amo,
             skip_confirm=args.yes,
         )
         return
