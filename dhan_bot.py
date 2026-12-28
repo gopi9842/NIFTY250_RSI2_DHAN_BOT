@@ -1101,6 +1101,67 @@ def _finalize_exit_state(
     save_state(state)
 
 
+def reconcile_active_trade_with_broker(
+    client: DhanClient,
+    cfg: StrategyConfig,
+    state: dict[str, Any],
+    trade: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Reconcile active_trade against Dhan positions/holdings before exit/entry logic."""
+    if not trade or cfg.dry_run:
+        return trade
+
+    sym = str(trade.get("symbol") or "").strip().upper()
+    sec_id = str(trade.get("security_id") or "").strip()
+    sec_ids, symbols, had_api_error = client.get_open_inventory_sets()
+
+    if had_api_error:
+        print("[RECONCILE_WARN] Could not fetch Dhan positions/holdings; keeping local state.")
+        return trade
+
+    still_open = (sec_id and sec_id in sec_ids) or (sym and sym in symbols)
+    if still_open:
+        return trade
+
+    today_ist = datetime.now(IST).strftime("%Y-%m-%d")
+    qty = int(trade.get("qty", 0))
+    entry_price = float(trade.get("entry_price", 0.0) or 0.0)
+    entry_date_str = str(trade.get("entry_date", ""))
+
+    # Best-effort fill price lookup from Dhan orders if a SELL was executed today.
+    exit_price = entry_price
+    order_rows = client._fetch_rows("orders") or []
+    for row in reversed(order_rows):
+        if not isinstance(row, dict):
+            continue
+        r_sec = DhanClient._extract_security_id(row)
+        r_sym = DhanClient._extract_symbol(row)
+        side = str(row.get("transactionType") or "").strip().upper()
+        status = str(row.get("orderStatus") or "").strip().upper()
+        if side == "SELL" and status == "TRADED" and (
+            (sec_id and r_sec == sec_id) or (sym and r_sym == sym)
+        ):
+            exit_price = _extract_fill_price(row, entry_price)
+            break
+
+    print(
+        f"[RECONCILE] {sym} (sec_id={sec_id}) not found in Dhan positions/holdings; "
+        f"marking CLOSED (EXTERNAL_MANUAL_EXIT) at {exit_price:.2f} and proceeding."
+    )
+    _finalize_exit_state(
+        state=state,
+        trade=trade,
+        sym=sym,
+        qty=qty,
+        entry_date_str=entry_date_str,
+        entry_price=entry_price,
+        exit_price=exit_price,
+        exit_reason="EXTERNAL_MANUAL_EXIT",
+        today_ist=today_ist,
+    )
+    return None
+
+
 def manual_close_active_trade(
     client: DhanClient,
     cfg: StrategyConfig,
@@ -1513,6 +1574,8 @@ def main() -> None:
 
     client.verify_egress_ip()
     client.verify_auth()
+
+    trade = reconcile_active_trade_with_broker(client, cfg, state, trade)
 
     symbols = load_symbols()
     print(f"[SCAN] Loaded {len(symbols)} symbols, mapped {len(sec_map)} NSE equity IDs.")
