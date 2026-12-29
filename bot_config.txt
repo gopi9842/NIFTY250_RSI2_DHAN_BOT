@@ -1,5 +1,5 @@
 # --- Execution Control ---
-DRY_RUN=false
+DRY_RUN=true
 RUN_TIME_IST=08:00
 RUN_WINDOW_MINUTES=450
 AMO_WINDOW_START_IST=08:00
@@ -11,7 +11,7 @@ ONLY_WEEKDAYS=true
 DROP_INCOMPLETE_TODAY_BAR=true
 
 # --- Capital & Sizing ---
-CAPITAL=50000
+CAPITAL=0
 TEST_QTY=0
 
 # --- Strategy Parameters ---
