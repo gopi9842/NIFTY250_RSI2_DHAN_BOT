@@ -12,9 +12,9 @@
   "last_sold_symbol": "ADANIPORTS",
   "last_sold_date": "2026-12-28",
   "limit_sell_attempt_date": "2026-12-29",
-  "amo_order_id": "2352612288043",
+  "amo_order_id": null,
   "amo_order_date": "2026-12-29",
-  "amo_failed_date": null,
+  "amo_failed_date": "2026-12-29",
   "fallback_limit_order_id": null,
   "fallback_limit_date": null
 }
